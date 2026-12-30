@@ -2,6 +2,7 @@
   "name": "zalo-vpoint-bot",
   "private": true,
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "@supabase/supabase-js": "^2.45.0"
   }
 }
