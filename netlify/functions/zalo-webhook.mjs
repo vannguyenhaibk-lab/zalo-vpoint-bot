@@ -73,11 +73,11 @@ async function docBangGia(supabase) {
   try {
     const { data, error, status } = await supabase
       .schema("public")
-      .from("bang gia")
+      .from("bang_gia")
       .select("hang_muc, chi_tiet");
 
     if (error || !Array.isArray(data)) {
-      logLoiSupabase('Lỗi đọc hang_muc và chi_tiet từ public."bang gia".', status, error);
+      logLoiSupabase("Lỗi đọc hang_muc và chi_tiet từ public.bang_gia.", status, error);
       return null;
     }
 
@@ -91,7 +91,7 @@ async function docBangGia(supabase) {
       .filter(Boolean)
       .join("\n");
   } catch {
-    console.error('[Supabase] Không xử lý được kết quả truy vấn public."bang gia".');
+    console.error("[Supabase] Không xử lý được kết quả truy vấn public.bang_gia.");
     return null;
   }
 }
@@ -107,7 +107,7 @@ async function hoiGemini(supabase, cauHoiKhach) {
     return null;
   }
   if (!bangGia) {
-    console.warn('[zalo-webhook] Gửi fallback vì public."bang gia" không có hang_muc hoặc chi_tiet có nội dung.');
+    console.warn("[zalo-webhook] Gửi fallback vì public.bang_gia không có hang_muc hoặc chi_tiet có nội dung.");
     return FALLBACK;
   }
 
@@ -172,10 +172,18 @@ async function hoiGemini(supabase, cauHoiKhach) {
 }
 
 async function guiTinZalo(chatId, text) {
-  const url = `https://bot-api.zaloplatforms.com/bot${process.env.ZALO_TOKEN}/sendMessage`;
-  await fetch(url, {
+  const token = process.env.ZALO_TOKEN?.trim();
+  if (!token) {
+    console.error("[Zalo] Thiếu ZALO_TOKEN.");
+    return;
+  }
+  const url = `https://bot-api.zaloplatforms.com/bot${token}/sendMessage`;
+  const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ chat_id: chatId, text: String(text) })
   });
+  if (!res.ok) {
+    console.error("[Zalo] Gửi tin nhắn thất bại.", { status: res.status });
+  }
 }
