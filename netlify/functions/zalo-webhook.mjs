@@ -2,6 +2,7 @@ import { ApiError, GoogleGenAI } from "@google/genai";
 import { createClient } from "@supabase/supabase-js";
 
 const FALLBACK = "Mình đã nhận thông tin, để anh Hải kiểm tra và phản hồi ngay nhé.";
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 
 export default async function handler(request) {
   const ok = new Response("OK", { status: 200 });
@@ -104,7 +105,7 @@ function logLoiSupabase(message, status, error) {
 async function hoiGemini(supabase, cauHoiKhach) {
   const bangGia = await docBangGia(supabase);
   if (bangGia === null) {
-    return null;
+    return FALLBACK;
   }
   if (!bangGia) {
     console.warn("[zalo-webhook] Gửi fallback vì public.bang_gia không có hang_muc hoặc chi_tiet có nội dung.");
@@ -118,45 +119,48 @@ async function hoiGemini(supabase, cauHoiKhach) {
     `Khách hỏi: ${cauHoiKhach}`
   ].join("\n");
 
+  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+
   let result;
   try {
     const legacyKey = process.env.GEMINI_KEY?.trim();
-    const useLegacyKey = legacyKey &&
+    const useLegacyKey =
+      legacyKey &&
       !process.env.GEMINI_API_KEY?.trim() &&
       !process.env.GOOGLE_GEMINI_BASE_URL?.trim();
     const gemini = useLegacyKey ? new GoogleGenAI({ apiKey: legacyKey }) : new GoogleGenAI();
     result = await gemini.models.generateContent({
-      model: "gemini-flash-latest",
+      model,
       contents: prompt,
       config: { temperature: 0.2 }
     });
   } catch (error) {
     if (error instanceof ApiError) {
-      console.error("[Gemini] API generateContent trả lỗi HTTP.", { status: error.status });
+      console.error("[Gemini] API generateContent trả lỗi HTTP.", { status: error.status, model });
     } else {
-      console.error("[Gemini] Không nhận được phản hồi generateContent hợp lệ.");
+      console.error("[Gemini] Không nhận được phản hồi generateContent hợp lệ.", { model });
     }
-    return null;
+    return FALLBACK;
   }
 
   if (result?.promptFeedback?.blockReason) {
-    console.error("[Gemini] Yêu cầu bị chặn.");
-    return null;
+    console.error("[Gemini] Yêu cầu bị chặn.", { model });
+    return FALLBACK;
   }
   if (!Array.isArray(result?.candidates)) {
-    console.error("[Gemini] Phản hồi generateContent thiếu danh sách câu trả lời hợp lệ.");
-    return null;
+    console.error("[Gemini] Phản hồi generateContent thiếu danh sách câu trả lời hợp lệ.", { model });
+    return FALLBACK;
   }
 
   const [candidate] = result.candidates;
   if (candidate?.finishReason && candidate.finishReason !== "STOP") {
-    console.error("[Gemini] Câu trả lời kết thúc bất thường.");
-    return null;
+    console.error("[Gemini] Câu trả lời kết thúc bất thường.", { model });
+    return FALLBACK;
   }
   const parts = candidate?.content?.parts ?? [];
   if (!Array.isArray(parts)) {
-    console.error("[Gemini] Nội dung câu trả lời sai định dạng.");
-    return null;
+    console.error("[Gemini] Nội dung câu trả lời sai định dạng.", { model });
+    return FALLBACK;
   }
   const reply = parts
     .filter((part) => !part?.thought && typeof part?.text === "string")
