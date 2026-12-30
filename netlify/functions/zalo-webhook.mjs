@@ -123,12 +123,9 @@ async function hoiGemini(supabase, cauHoiKhach) {
 
   let result;
   try {
-    const legacyKey = process.env.GEMINI_KEY?.trim();
-    const useLegacyKey =
-      legacyKey &&
-      !process.env.GEMINI_API_KEY?.trim() &&
-      !process.env.GOOGLE_GEMINI_BASE_URL?.trim();
-    const gemini = useLegacyKey ? new GoogleGenAI({ apiKey: legacyKey }) : new GoogleGenAI();
+    const apiKey =
+      process.env.GEMINI_KEY?.trim() || process.env.GEMINI_API_KEY?.trim();
+    const gemini = apiKey ? new GoogleGenAI({ apiKey }) : new GoogleGenAI();
     result = await gemini.models.generateContent({
       model,
       contents: prompt,
@@ -136,9 +133,16 @@ async function hoiGemini(supabase, cauHoiKhach) {
     });
   } catch (error) {
     if (error instanceof ApiError) {
-      console.error("[Gemini] API generateContent trả lỗi HTTP.", { status: error.status, model });
+      console.error("[Gemini] API generateContent trả lỗi HTTP.", {
+        status: error.status,
+        model,
+        message: error.message
+      });
     } else {
-      console.error("[Gemini] Không nhận được phản hồi generateContent hợp lệ.", { model });
+      console.error("[Gemini] Không nhận được phản hồi generateContent hợp lệ.", {
+        model,
+        message: error instanceof Error ? error.message : String(error)
+      });
     }
     return FALLBACK;
   }
