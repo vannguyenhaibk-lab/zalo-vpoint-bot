@@ -1712,10 +1712,6 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
           : `Dạ em đã nhận danh thiếp ${addr} gửi nhưng hệ thống chưa đọc được số bên trong. Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
     const askText = applyHonorific(rawAsk, st0);
     const sent = await sendZaloMessage(chatId, askText);
-    const sample = JSON.stringify(rawPayload || {}).slice(0, 400);
-    await forwardToAdmin(`[Danh thiếp chưa đọc được SĐT]
-• Khách: ${customerLabel(st0)}
-• Mẫu dữ liệu: ${sample}`);
     await saveMessageLog({
       message_id: messageId || null,
       chat_id: chatId,
@@ -1743,7 +1739,6 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
   const isFirst = !st0.exists && history.length === 0;
   const r = await decide(st0, effectiveText, hasMedia, history);
   if (visionNote && r.forward.length === 0) {
-    r.forward.push(`${visionNote}\n• Khách: ${customerLabel(st0)}`);
   }
 
   const draftReply = await buildReply(r, { text: effectiveText, history, isFirst });
