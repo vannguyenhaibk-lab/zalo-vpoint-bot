@@ -1359,50 +1359,92 @@ function normalizePhoneCandidate(raw) {
   return isValidPhone(d) ? d : null;
 }
 
-function findContactPhoneInPayload(payload) {
+const SKIP_PHONE_KEYS = new Set([
+  "chat_id",
+  "user_id",
+  "from_id",
+  "to_id",
+  "sender_id",
+  "recipient_id",
+  "message_id",
+  "msg_id",
+  "event_id",
+  "oa_id",
+  "bot_id",
+  "app_id",
+  "uid",
+  "id",
+  "timestamp",
+  "date",
+  "time",
+  "created_at",
+  "updated_at",
+  "url",
+  "thumbnail",
+  "avatar",
+  "photo",
+  "image",
+]);
+const PHONE_KEY_RE = /(phone|mobile|tel|contact|vcard|sdt|number|num)/i;
+
+function isContactEventPayload(payload, msgType) {
   const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
   const msg = data?.message || payload?.message || {};
-  const attachments = Array.isArray(msg?.attachments)
-    ? msg.attachments
-    : Array.isArray(data?.attachments)
-      ? data.attachments
-      : [];
+  const sigStr = [
+    msgType,
+    payload?.event_name,
+    data?.event_name,
+    Object.keys(msg || {}).join(" "),
+    Object.keys(data || {}).join(" "),
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return /(contact|danh_thiep|vcard|share_card|shared_contact|user_send_contact)/i.test(sigStr);
+}
 
-  const buckets = [msg?.contact, data?.contact, payload?.contact, ...attachments];
-  for (const item of buckets) {
-    if (!item || typeof item !== "object") continue;
-    const direct =
-      item?.phone ??
-      item?.phone_number ??
-      item?.mobile ??
-      item?.tel ??
-      item?.payload?.phone ??
-      item?.payload?.phone_number ??
-      item?.payload?.mobile ??
-      item?.payload?.number;
-    if (direct) {
-      const p = normalizePhoneCandidate(direct);
-      if (p) return p;
-    }
-    const rawStr = [
-      item?.text,
-      item?.description,
-      item?.payload?.description,
-      item?.payload?.title,
-      item?.payload?.name,
-      item?.payload?.vcard,
-      item?.vcard,
-    ]
-      .filter(Boolean)
-      .join(" ");
-    if (rawStr) {
-      for (const m of rawStr.matchAll(/(?:\+?84|0)?[35789](?:[\s.\-]?\d){8}(?!\d)/g)) {
+// Quét đệ quy toàn bộ payload (bỏ qua ID/timestamp/URL) để bắt SĐT dù Zalo đặt ở trường nào.
+function findContactPhoneInPayload(payload) {
+  let fallback9 = null;
+
+  function scan(node, keyHint, depth) {
+    if (node == null || depth > 7) return null;
+    if (typeof node === "string" || typeof node === "number") {
+      const s = String(node).trim();
+      if (!s || /^https?:\/\//i.test(s)) return null;
+      const isPhoneKey = PHONE_KEY_RE.test(keyHint || "");
+      // Ưu tiên số có đủ đầu 0 / +84
+      for (const m of s.matchAll(/(?<!\d)(?:\+?84|0)[35789](?:[\s.\-]?\d){8}(?!\d)/g)) {
         const p = normalizePhoneCandidate(m[0]);
         if (p) return p;
       }
+      // Chấp nhận 9 số thiếu số 0 đầu (ví dụ "966 161 021") khi nằm trong trường liên quan phone/contact
+      if (isPhoneKey) {
+        const p9 = normalizePhoneCandidate(s);
+        if (p9 && !fallback9) fallback9 = p9;
+      }
+      return null;
     }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const hit = scan(item, keyHint, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (typeof node === "object") {
+      for (const [k, v] of Object.entries(node)) {
+        const lk = k.toLowerCase();
+        if (SKIP_PHONE_KEYS.has(lk)) continue;
+        // Bỏ qua object chat/sender/from/recipient để không lấy nhầm ID người dùng
+        if (lk === "chat" || lk === "sender" || lk === "from" || lk === "recipient") continue;
+        const hit = scan(v, PHONE_KEY_RE.test(lk) ? lk : keyHint, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
   }
-  return null;
+
+  return scan(payload, "", 0) || fallback9;
 }
 
 function findImageUrlInPayload(payload) {
@@ -1518,7 +1560,7 @@ async function extractInfoFromImage(imageUrl) {
 
 // ---------- Xử lý tin ----------
 
-async function handleMessage({ text, chatId, messageId, msgType, hasMedia, contactPhone, imageUrl }) {
+async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isContactEvent, contactPhone, imageUrl, rawPayload }) {
   const [isDuplicate, history, st0] = await Promise.all([
     isDuplicateMessage(messageId),
     fetchRecentChatHistory(chatId, 10),
@@ -1544,6 +1586,29 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, conta
   let effectiveText = text || "";
   if (contactPhone && !effectiveText.includes(contactPhone)) {
     effectiveText = effectiveText ? `${effectiveText} ${contactPhone}` : contactPhone;
+  }
+
+  // Khách gửi danh thiếp Zalo nhưng payload không có số điện thoại đọc được:
+  // Không im lặng — nhắc khách gõ thẳng SĐT và báo mẫu payload cho anh Hải/log.
+  if (isContactEvent && !contactPhone && !effectiveText) {
+    const askText =
+      `Dạ em đã nhận danh thiếp anh/chị gửi nhưng hệ thống chưa đọc được số bên trong. ` +
+      `Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+    const sent = await sendZaloMessage(chatId, askText);
+    const sample = JSON.stringify(rawPayload || {}).slice(0, 400);
+    await forwardToAdmin(`[Danh thiếp chưa đọc được SĐT]
+• Khách (chat_id): ${chatId}
+• Mẫu dữ liệu: ${sample}`);
+    await saveMessageLog({
+      message_id: messageId || null,
+      chat_id: chatId,
+      intent: "CONTACT_CARD_UNREAD",
+      msg_type: msgType,
+      user_text: "[DANH_THIEP]",
+      reply_text: askText,
+      sent,
+    });
+    return { intent: "CONTACT_CARD_UNREAD", sent };
   }
 
   let visionNote = "";
@@ -1633,8 +1698,8 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, ignored: true, reason: "admin" });
   }
 
-  if (!parsed.text && !parsed.hasMedia && !parsed.contactPhone) {
-    console.log("[Webhook] Ignored payload without text/media/contact");
+  if (!parsed.text && !parsed.hasMedia && !parsed.contactPhone && !parsed.isContactEvent) {
+    console.log("[Webhook] Ignored payload without text/media/contact:", JSON.stringify(payload).slice(0, 600));
     return res.status(200).json({ ok: true, ignored: true });
   }
 
@@ -1679,11 +1744,12 @@ function extractZaloMessage(payload) {
 
   const msgType = String(messageObj?.msg_type || data?.msg_type || payload?.event_name || "text").toLowerCase();
   const hasMedia = attachments.length > 0 || /photo|image|sticker|file|media|audio|video/.test(msgType);
+  const isContactEvent = isContactEventPayload(payload, msgType);
   const contactPhone = findContactPhoneInPayload(payload);
   const imageUrl = findImageUrlInPayload(payload);
 
-  if (!text && (hasMedia || /contact/.test(msgType))) {
-    console.log("[Webhook] non-text payload sample:", JSON.stringify(payload).slice(0, 600));
+  if (!text && (hasMedia || isContactEvent || !contactPhone)) {
+    console.log("[Webhook] non-text/contact payload:", JSON.stringify(payload).slice(0, 800));
   }
 
   return {
@@ -1692,7 +1758,9 @@ function extractZaloMessage(payload) {
     messageId: String(messageId || "").trim(),
     msgType,
     hasMedia,
+    isContactEvent,
     contactPhone,
     imageUrl,
+    rawPayload: payload,
   };
 }
