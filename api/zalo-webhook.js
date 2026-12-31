@@ -1699,11 +1699,17 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
   // Khách gửi danh thiếp Zalo nhưng payload không có số điện thoại đọc được:
   // Không im lặng — nhắc khách gõ thẳng SĐT và báo mẫu payload cho anh Hải/log.
   if (isContactEvent && !contactPhone && !effectiveText) {
+    st0.collected = st0.collected || {};
+    const cardCount = (Number(st0.collected.contact_card_count) || 0) + 1;
+    st0.collected.contact_card_count = cardCount;
     const isUnsupported = /unsupported/i.test(String(rawPayload?.event_name || msgType || ""));
     const addr = getCustomerAddress(st0, true);
-    const rawAsk = isUnsupported
-      ? `Dạ ${addr} ơi, hiện Zalo chưa hỗ trợ bot đọc trực tiếp danh thiếp (hoặc định dạng này). Anh/chị gõ giúp em số điện thoại bằng chữ (hoặc chụp ảnh màn hình gửi qua đây) để em ghi nhận nhanh nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
-      : `Dạ em đã nhận danh thiếp ${addr} gửi nhưng hệ thống chưa đọc được số bên trong. Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+    const rawAsk =
+      cardCount === 1
+        ? `Dạ ${addr} ơi, hiện Zalo chưa hỗ trợ bot đọc số điện thoại dạng danh thiếp ạ. Khi anh/chị nhập số điện thoại vào ô chat sẽ xuất hiện thẻ danh thiếp ngay phía trên, anh/chị tích vào dấu "X" để không gửi dạng danh thiếp rồi gửi giúp em nhé ạ.`
+        : isUnsupported
+          ? `Dạ ${addr} ơi, hiện Zalo chưa hỗ trợ bot đọc trực tiếp danh thiếp (hoặc định dạng này). Anh/chị gõ giúp em số điện thoại bằng chữ (hoặc chụp ảnh màn hình gửi qua đây) để em ghi nhận nhanh nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
+          : `Dạ em đã nhận danh thiếp ${addr} gửi nhưng hệ thống chưa đọc được số bên trong. Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
     const askText = applyHonorific(rawAsk, st0);
     const sent = await sendZaloMessage(chatId, askText);
     const sample = JSON.stringify(rawPayload || {}).slice(0, 400);
