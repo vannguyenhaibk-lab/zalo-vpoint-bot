@@ -126,6 +126,10 @@ async function fetchBangGiaFallback() {
 
 async function sendZaloMessage(chatId, text) {
   const botToken = (process.env.ZALO_TOKEN || "").trim();
+  const apiBase = (process.env.ZALO_BOT_API_BASE || "https://bot-api.zalo.me")
+    .trim()
+    .replace(/\/+$/, "");
+
   if (!botToken || !chatId || !text) {
     console.warn("[Zalo] Skip send:", {
       hasToken: Boolean(botToken),
@@ -135,19 +139,30 @@ async function sendZaloMessage(chatId, text) {
     return false;
   }
 
-  const url = `https://bot-api.zalo.me/bot${encodeURIComponent(botToken)}/sendMessage`;
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId, text }),
-  });
+  const url = `${apiBase}/bot${encodeURIComponent(botToken)}/sendMessage`;
 
-  if (!res.ok) {
-    const errBody = await res.text().catch(() => "");
-    console.error("[Zalo] sendMessage HTTP:", res.status, errBody.slice(0, 400));
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      console.error("[Zalo] sendMessage HTTP:", res.status, errBody.slice(0, 400));
+      return false;
+    }
+    return true;
+  } catch (e) {
+    // Lỗi mạng/DNS: log host đang dùng để debug, không làm crash webhook
+    console.error(
+      "[Zalo] sendMessage network error:",
+      apiBase,
+      e?.cause?.code || e?.message || e
+    );
     return false;
   }
-  return true;
 }
 
 export default async function handler(req, res) {
@@ -199,6 +214,12 @@ export default async function handler(req, res) {
     }
   }
 
-  const sent = await sendZaloMessage(chatId, replyText);
+  let sent = false;
+  try {
+    sent = await sendZaloMessage(chatId, replyText);
+  } catch (e) {
+    console.error("[Zalo] unexpected send error:", e?.message || e);
+  }
+
   return res.status(200).json({ ok: true, sent });
 }
