@@ -1,72 +1,20 @@
 // api/zalo-webhook.js
+import {
+  GREETING,
+  TIMEOUT,
+  enforcePronouns,
+  fetchWithTimeout,
+  getHeader,
+  getSupabaseConfig,
+  parseJsonBody,
+  saveMessageLog,
+  sendZaloMessage,
+} from "../lib/core.js";
+
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
-const DEFAULT_ZALO_API_BASE = "https://bot-api.zaloplatforms.com";
-const FOLLOWUP_DELAY_MS = 30 * 60 * 1000;
-const FOLLOWUP_30D_MS = 30 * 24 * 60 * 60 * 1000;
-const MONTHLY_REMINDER_TEXT = "Em vẫn thu vpoint nhé. Có vpoint báo em";
-const GREETING = "Chào anh chị! Em là trợ lý VPoint của A Hải. Em có thể giúp gì cho anh chị?";
 
-const TIMEOUT = {
-  supabase: 4000,
-  gemini: 6000,
-  zalo: 6000,
-  followupQuery: 6000,
-};
-
-// Quy định xưng hô: bot luôn xưng "em", gọi khách là "anh/chị".
-// Mọi nội dung gửi đi đều qua hàm này để sửa cách xưng sai nếu có.
-function enforcePronouns(text) {
-  const fix = (match, _p1, offset, whole) => {
-    const replacement = /^[A-ZÀ-Ỹ]/.test(match) ? "Anh/Chị" : "anh/chị";
-    return replacement;
-  };
-  return String(text || "")
-    .replace(/(?<![\p{L}])(bạn|bác)(?![\p{L}])/giu, fix)
-    .replace(/(?<![\p{L}])(mình|tôi)(?![\p{L}])/giu, (m) =>
-      /^[A-ZÀ-Ỹ]/.test(m) ? "Em" : "em"
-    );
-}
-
-function getHeader(req, name) {
-  const target = name.toLowerCase();
-  if (req.headers && typeof req.headers.get === "function") {
-    return req.headers.get(target) || "";
-  }
-  const headers = req.headers || {};
-  return headers[target] || headers[name] || "";
-}
-
-function parseJsonBody(req) {
-  if (!req.body) return {};
-  if (typeof req.body === "string") {
-    try {
-      return JSON.parse(req.body);
-    } catch {
-      return {};
-    }
-  }
-  return req.body;
-}
-
-function getSupabaseConfig() {
-  const url = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
-  const key = (
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    ""
-  ).trim();
-  return { url, key };
-}
-
-async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, { ...options, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
+const PRONOUN_RULE =
+  'Xưng "em" và gọi khách là "anh/chị". Tuyệt đối không dùng "bạn", "bác", "mình", "tôi".';
 
 function extractZaloMessage(payload) {
   const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
@@ -163,39 +111,6 @@ async function fetchRecentChatHistory(chatId, limit = 10) {
   }
 }
 
-async function fetchBangGiaRows() {
-  const { url, key } = getSupabaseConfig();
-  if (!url || !key) return [];
-
-  try {
-    const res = await fetchWithTimeout(
-      `${url}/rest/v1/bang_gia?select=*`,
-      { headers: { apikey: key, Authorization: `Bearer ${key}` } },
-      TIMEOUT.supabase
-    );
-    if (!res.ok) {
-      console.error("[Supabase] bang_gia HTTP:", res.status);
-      return [];
-    }
-    const rows = await res.json();
-    return Array.isArray(rows) ? rows : [];
-  } catch (e) {
-    console.error("[Supabase] bang_gia fetch failed:", e?.message || e);
-    return [];
-  }
-}
-
-function formatBangGiaRows(rows) {
-  return rows
-    .map(
-      (r) =>
-        `- ${r.hang_muc || r.ten || r.loai || "VPoint"}: ${
-          r.chi_tiet ?? r.gia ?? r.don_gia ?? ""
-        }`
-    )
-    .join("\n");
-}
-
 function findPreviousPriceQuote(history) {
   if (!Array.isArray(history) || history.length === 0) return null;
   for (let i = history.length - 1; i >= 0; i--) {
@@ -211,13 +126,12 @@ function findPreviousPriceQuote(history) {
   return null;
 }
 
-// Tách số lượng VPoint. Hỗ trợ: "10k", "1.5k", "10,000", "10.000", "10000".
-// Bỏ qua năm (1900-2100).
+// Hỗ trợ: "10k", "1.5k", "10,000", "10.000", "10000". Bỏ qua năm 1900-2100.
 function extractVPointAmount(text) {
   let t = String(text || "").toLowerCase();
 
   t = t.replace(/(\d)[.,](?=\d{3}\b)/g, "$1"); // "10,000" / "10.000" -> "10000"
-  t = t.replace(/,/g, ".");                    // "1,5k" -> "1.5k"
+  t = t.replace(/,/g, "."); // "1,5k" -> "1.5k"
 
   const kMatch = t.match(/(\d+(?:\.\d+)?)\s*(k|nghìn|ngàn)\b/);
   if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
@@ -255,21 +169,6 @@ function detectIntent(text, hasMedia, history) {
   return "GENERAL";
 }
 
-function buildFullPriceTableMessage(bangGiaRows) {
-  if (bangGiaRows.length > 0) {
-    return "Bảng giá hiện tại như sau:\n" + formatBangGiaRows(bangGiaRows);
-  }
-  // Dự phòng khi bảng bang_gia trống hoặc lỗi.
-  return [
-    "Bảng giá hiện tại như sau:",
-    "- VPoint >= 10k: 92%",
-    "- VPoint < 10k: 90%",
-    "- Voucher VinFast: Hỗ trợ theo từng đợt phát hành.",
-    "- Voucher Vinmec: Hỗ trợ theo điều kiện thực tế.",
-    "- Đóng học Vinschool: Hỗ trợ toàn quốc (cần mã học sinh và kỳ đóng).",
-  ].join("\n");
-}
-
 function buildDeterministicVPointReply(text, history) {
   const amount = extractVPointAmount(text);
   const previousQuote = findPreviousPriceQuote(history);
@@ -303,7 +202,7 @@ function buildDeterministicVPointReply(text, history) {
   return `${currentQuoteLine} Anh/chị chụp giúp em ảnh VinClub để xác nhận thêm nhé.`;
 }
 
-// Kiểm tra câu Gemini viết lại có đúng tỷ lệ và số lượng, không có số lạ.
+// Kiểm tra câu Gemini giữ đúng tỷ lệ và số lượng, không có số lạ.
 function isPriceReplyConsistent(geminiText, amount, rateLabel) {
   if (!geminiText || !amount) return false;
   if (!geminiText.includes(rateLabel)) return false;
@@ -315,9 +214,7 @@ function isPriceReplyConsistent(geminiText, amount, rateLabel) {
 
 async function callGemini(promptText) {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
-  if (!apiKey) {
-    throw new Error("Missing GEMINI_API_KEY");
-  }
+  if (!apiKey) throw new Error("Missing GEMINI_API_KEY");
 
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     GEMINI_MODEL
@@ -366,268 +263,13 @@ async function callGemini(promptText) {
   );
 }
 
-// Quy định chung cho mọi prompt gửi Gemini.
-const PRONOUN_RULE =
-  'Xưng "em" và gọi khách là "anh/chị". Tuyệt đối không dùng "bạn", "bác", "mình", "tôi".';
-
-async function sendZaloMessage(chatId, rawText) {
-  const text = enforcePronouns(rawText);
-  const botToken = (process.env.ZALO_BOT_TOKEN || process.env.ZALO_TOKEN || "").trim();
-  const apiBase = (process.env.ZALO_BOT_API_BASE || DEFAULT_ZALO_API_BASE)
-    .trim()
-    .replace(/\/+$/, "");
-
-  if (!botToken || !chatId || !text) {
-    console.warn("[Zalo] Skip send:", {
-      hasToken: Boolean(botToken),
-      hasChatId: Boolean(chatId),
-      hasText: Boolean(text),
-    });
-    return false;
-  }
-
-  const url = `${apiBase}/bot${encodeURIComponent(botToken)}/sendMessage`;
-
-  try {
-    const res = await fetchWithTimeout(
-      url,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, text }),
-      },
-      TIMEOUT.zalo
-    );
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      console.error("[Zalo] sendMessage HTTP:", res.status, errBody.slice(0, 400));
-      return false;
-    }
-    return true;
-  } catch (e) {
-    console.error(
-      "[Zalo] sendMessage network error:",
-      apiBase,
-      e?.cause?.code || e?.message || e
-    );
-    return false;
-  }
-}
-
-async function saveMessageLog(record) {
-  const { url, key } = getSupabaseConfig();
-  if (!url || !key) return;
-
-  try {
-    const res = await fetchWithTimeout(
-      `${url}/rest/v1/zalo_messages`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-          Prefer: "return=minimal",
-        },
-        body: JSON.stringify(record),
-      },
-      TIMEOUT.supabase
-    );
-    if (!res.ok) {
-      const err = await res.text().catch(() => "");
-      console.error("[Supabase] saveMessageLog HTTP:", res.status, err.slice(0, 300));
-    }
-  } catch (e) {
-    console.error("[Supabase] saveMessageLog failed:", e?.message || e);
-  }
-}
-
-// Cron phải có CRON_SECRET. Thiếu secret thì từ chối, không mở cho mọi người.
-function isAuthorizedCron(req) {
-  const cronSecret = (process.env.CRON_SECRET || "").trim();
-  if (!cronSecret) return false;
-
-  const authHeader = getHeader(req, "authorization").trim();
-  const customHeader = getHeader(req, "x-cron-secret").trim();
-  return authHeader === `Bearer ${cronSecret}` || customHeader === cronSecret;
-}
-
-async function processFollowups() {
-  const { url, key } = getSupabaseConfig();
-  if (!url || !key) {
-    return { ok: false, error: "Missing Supabase config" };
-  }
-
-  const sinceIso = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
-  const res = await fetchWithTimeout(
-    `${url}/rest/v1/zalo_messages?created_at=gte.${encodeURIComponent(
-      sinceIso
-    )}&select=chat_id,intent,user_text,reply_text,created_at&order=created_at.desc&limit=1000`,
-    { headers: { apikey: key, Authorization: `Bearer ${key}` } },
-    TIMEOUT.followupQuery
-  );
-
-  if (!res.ok) {
-    return { ok: false, error: `Supabase HTTP ${res.status}` };
-  }
-
-  const rows = await res.json();
-  if (!Array.isArray(rows) || rows.length === 0) {
-    return { ok: true, checked: 0, sent: 0, sent30m: 0, sent30d: 0 };
-  }
-
-  const byChat = new Map();
-  for (const row of rows) {
-    if (!row?.chat_id) continue;
-    if (!byChat.has(row.chat_id)) byChat.set(row.chat_id, []);
-    byChat.get(row.chat_id).push(row);
-  }
-
-  const now = Date.now();
-  let sent30m = 0;
-  let sent30d = 0;
-  let bangGiaRows = null; // chỉ tải một lần cho cả đợt
-
-  for (const [chatId, chatRows] of byChat.entries()) {
-    // chatRows đang ở thứ tự mới -> cũ, nên ordered là cũ -> mới.
-    const ordered = chatRows.slice().reverse();
-    const last = ordered[ordered.length - 1];
-    if (!last?.created_at) continue;
-
-    const lastTime = new Date(last.created_at).getTime();
-    if (Number.isNaN(lastTime)) continue;
-    const elapsed = now - lastTime;
-
-    // Đã gửi nhắc 30 ngày trong chu kỳ hiện tại chưa (chu kỳ kết thúc khi khách nhắn lại).
-    const hasSent30dInCurrentCycle = (() => {
-      for (let i = ordered.length - 1; i >= 0; i--) {
-        const r = ordered[i];
-        if (r.intent === "FOLLOWUP_30D") return true;
-        if (r.user_text && !String(r.user_text).startsWith("[AUTO_FOLLOWUP_")) {
-          return false;
-        }
-      }
-      return false;
-    })();
-
-    if (elapsed >= FOLLOWUP_30D_MS && !hasSent30dInCurrentCycle) {
-      const sent = await sendZaloMessage(chatId, MONTHLY_REMINDER_TEXT);
-      await saveMessageLog({
-        message_id: `followup30d_${chatId}_${Math.floor(now / 86400000)}`,
-        chat_id: chatId,
-        intent: "FOLLOWUP_30D",
-        msg_type: "system_followup",
-        user_text: "[AUTO_FOLLOWUP_30D]",
-        reply_text: enforcePronouns(MONTHLY_REMINDER_TEXT),
-        sent,
-      });
-      if (sent) sent30d++;
-      continue;
-    }
-
-    if (last.intent === "FOLLOWUP_2" || last.intent === "FOLLOWUP_30D") continue;
-    if (elapsed < FOLLOWUP_DELAY_MS) continue;
-
-    const lastReply = String(last.reply_text || "");
-    const askedVPoint =
-      last.intent === "VPOINT_PRICE" &&
-      /bao nhiêu vpoint|vinclub/i.test(lastReply) &&
-      !/(90%|92%|trên 100k)/i.test(lastReply);
-
-    if (askedVPoint) {
-      const replyText = "Dạ anh/chị có bao nhiêu VPoint ạ?";
-      const sent = await sendZaloMessage(chatId, replyText);
-      await saveMessageLog({
-        message_id: `followup1_${chatId}_${Math.floor(now / 60000)}`,
-        chat_id: chatId,
-        intent: "FOLLOWUP_1",
-        msg_type: "system_followup",
-        user_text: "[AUTO_FOLLOWUP_1]",
-        reply_text: enforcePronouns(replyText),
-        sent,
-      });
-      if (sent) sent30m++;
-      continue;
-    }
-
-    if (last.intent === "FOLLOWUP_1") {
-      if (bangGiaRows === null) bangGiaRows = await fetchBangGiaRows();
-      const replyText = buildFullPriceTableMessage(bangGiaRows);
-      const sent = await sendZaloMessage(chatId, replyText);
-      await saveMessageLog({
-        message_id: `followup2_${chatId}_${Math.floor(now / 60000)}`,
-        chat_id: chatId,
-        intent: "FOLLOWUP_2",
-        msg_type: "system_followup",
-        user_text: "[AUTO_FOLLOWUP_2]",
-        reply_text: enforcePronouns(replyText),
-        sent,
-      });
-      if (sent) sent30m++;
-    }
-  }
-
-  return { ok: true, checked: byChat.size, sent: sent30m + sent30d, sent30m, sent30d };
-}
-
-export default async function handler(req, res) {
-  if (req.method === "GET") {
-    const reqUrl = new URL(req.url || "/", "http://localhost");
-    const action = req.query?.action || reqUrl.searchParams.get("action") || "";
-
-    if (action === "followups") {
-      if (!isAuthorizedCron(req)) {
-        return res.status(401).json({ ok: false, error: "Unauthorized cron" });
-      }
-      const result = await processFollowups();
-      return res.status(200).json(result);
-    }
-    return res.status(200).json({ ok: true, service: "zalo-webhook" });
-  }
-
-  if (req.method !== "POST") {
-    return res.status(405).json({ ok: false, error: "Method not allowed" });
-  }
-
-  const expectedSecret = (process.env.ZALO_WEBHOOK_SECRET || "").trim();
-  if (!expectedSecret) {
-    console.error("[Webhook] ZALO_WEBHOOK_SECRET not configured");
-    return res.status(500).json({ ok: false, error: "Webhook secret not configured" });
-  }
-
-  const receivedSecret = (
-    getHeader(req, "x-bot-api-secret-token") ||
-    getHeader(req, "x-zalo-webhook-secret") ||
-    ""
-  ).trim();
-
-  if (receivedSecret !== expectedSecret) {
-    console.warn("[Webhook] Secret mismatch");
-    return res.status(401).json({ ok: false, error: "Unauthorized" });
-  }
-
-  const payload = parseJsonBody(req);
-  const { text, chatId, messageId, msgType, hasMedia } = extractZaloMessage(payload);
-
-  if (!chatId) {
-    console.log("[Webhook] Ignored payload without chatId, keys:", Object.keys(payload || {}));
-    return res.status(200).json({ ok: true, ignored: true, reason: "missing_chat_id" });
-  }
-
-  if (!text && !hasMedia) {
-    console.log("[Webhook] Ignored payload without text/media, keys:", Object.keys(payload || {}));
-    return res.status(200).json({ ok: true, ignored: true });
-  }
-
+async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
   const [isDuplicate, history] = await Promise.all([
     isDuplicateMessage(messageId),
     fetchRecentChatHistory(chatId, 10),
   ]);
 
-  if (isDuplicate) {
-    return res.status(200).json({ ok: true, duplicate: true });
-  }
+  if (isDuplicate) return { duplicate: true };
 
   const isFirstMessage = history.length === 0;
   const intent = detectIntent(text, hasMedia, history);
@@ -685,13 +327,7 @@ export default async function handler(req, res) {
   }
 
   replyText = enforcePronouns(replyText);
-
-  let sent = false;
-  try {
-    sent = await sendZaloMessage(chatId, replyText);
-  } catch (e) {
-    console.error("[Zalo] unexpected send error:", e?.message || e);
-  }
+  const sent = await sendZaloMessage(chatId, replyText);
 
   await saveMessageLog({
     message_id: messageId || null,
@@ -703,5 +339,54 @@ export default async function handler(req, res) {
     sent,
   });
 
-  return res.status(200).json({ ok: true, intent, sent });
+  return { intent, sent };
+}
+
+export default async function handler(req, res) {
+  if (req.method === "GET") {
+    return res.status(200).json({ ok: true, service: "zalo-webhook" });
+  }
+
+  if (req.method !== "POST") {
+    return res.status(405).json({ ok: false, error: "Method not allowed" });
+  }
+
+  const expectedSecret = (process.env.ZALO_WEBHOOK_SECRET || "").trim();
+  if (!expectedSecret) {
+    console.error("[Webhook] ZALO_WEBHOOK_SECRET not configured");
+    return res.status(500).json({ ok: false, error: "Webhook secret not configured" });
+  }
+
+  const receivedSecret = (
+    getHeader(req, "x-bot-api-secret-token") ||
+    getHeader(req, "x-zalo-webhook-secret") ||
+    ""
+  ).trim();
+
+  if (receivedSecret !== expectedSecret) {
+    console.warn("[Webhook] Secret mismatch");
+    return res.status(401).json({ ok: false, error: "Unauthorized" });
+  }
+
+  const payload = parseJsonBody(req);
+  const parsed = extractZaloMessage(payload);
+
+  if (!parsed.chatId) {
+    console.log("[Webhook] Ignored payload without chatId, keys:", Object.keys(payload || {}));
+    return res.status(200).json({ ok: true, ignored: true, reason: "missing_chat_id" });
+  }
+
+  if (!parsed.text && !parsed.hasMedia) {
+    console.log("[Webhook] Ignored payload without text/media");
+    return res.status(200).json({ ok: true, ignored: true });
+  }
+
+  try {
+    const result = await handleMessage(parsed);
+    return res.status(200).json({ ok: true, ...result });
+  } catch (e) {
+    // Trả 200 để Zalo không gửi lại liên tục khi lỗi nội bộ. Lỗi đã được ghi log.
+    console.error("[Webhook] handler failed:", e?.message || e);
+    return res.status(200).json({ ok: true, error: "internal" });
+  }
 }
