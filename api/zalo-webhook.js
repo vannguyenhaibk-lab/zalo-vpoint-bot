@@ -1399,7 +1399,7 @@ function isContactEventPayload(payload, msgType) {
   ]
     .filter(Boolean)
     .join(" ");
-  return /(contact|danh_thiep|vcard|share_card|shared_contact|user_send_contact)/i.test(sigStr);
+  return /(contact|danh_thiep|vcard|share_card|shared_contact|user_send_contact|message\.unsupported\.received)/i.test(sigStr);
 }
 
 // Quét đệ quy toàn bộ payload (bỏ qua ID/timestamp/URL) để bắt SĐT dù Zalo đặt ở trường nào.
@@ -1591,9 +1591,10 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
   // Khách gửi danh thiếp Zalo nhưng payload không có số điện thoại đọc được:
   // Không im lặng — nhắc khách gõ thẳng SĐT và báo mẫu payload cho anh Hải/log.
   if (isContactEvent && !contactPhone && !effectiveText) {
-    const askText =
-      `Dạ em đã nhận danh thiếp anh/chị gửi nhưng hệ thống chưa đọc được số bên trong. ` +
-      `Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+    const isUnsupported = /unsupported/i.test(String(rawPayload?.event_name || msgType || ""));
+    const askText = isUnsupported
+      ? `Dạ hiện Zalo chưa hỗ trợ bot đọc trực tiếp danh thiếp (hoặc định dạng này). Anh/chị gõ giúp em số điện thoại bằng chữ (hoặc chụp ảnh màn hình gửi qua đây) để em ghi nhận nhanh nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
+      : `Dạ em đã nhận danh thiếp anh/chị gửi nhưng hệ thống chưa đọc được số bên trong. Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
     const sent = await sendZaloMessage(chatId, askText);
     const sample = JSON.stringify(rawPayload || {}).slice(0, 400);
     await forwardToAdmin(`[Danh thiếp chưa đọc được SĐT]
@@ -1742,8 +1743,8 @@ function extractZaloMessage(payload) {
       ? data.attachments
       : [];
 
-  const msgType = String(messageObj?.msg_type || data?.msg_type || payload?.event_name || "text").toLowerCase();
-  const hasMedia = attachments.length > 0 || /photo|image|sticker|file|media|audio|video/.test(msgType);
+  const msgType = String(messageObj?.message_type || messageObj?.msg_type || data?.msg_type || payload?.event_name || "text").toLowerCase();
+  const hasMedia = attachments.length > 0 || Boolean(messageObj?.photo_url) || /photo|image|sticker|file|media|audio|video|voice/.test(msgType);
   const isContactEvent = isContactEventPayload(payload, msgType);
   const contactPhone = findContactPhoneInPayload(payload);
   const imageUrl = findImageUrlInPayload(payload);
