@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/zalo-webhook?action=followups",
+      "schedule": "*/10 * * * *"
+    }
+  ]
+}
