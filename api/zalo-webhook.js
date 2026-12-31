@@ -1,5 +1,6 @@
 // api/zalo-webhook.js
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+const DEFAULT_ZALO_API_BASE = "https://bot-api.zaloplatforms.com";
 
 function getHeader(req, name) {
   const target = name.toLowerCase();
@@ -50,7 +51,7 @@ function extractZaloMessage(payload) {
 }
 
 async function callGemini(promptText) {
-  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
   if (!apiKey) {
     throw new Error("Missing GEMINI_API_KEY");
   }
@@ -126,7 +127,7 @@ async function fetchBangGiaFallback() {
 
 async function sendZaloMessage(chatId, text) {
   const botToken = (process.env.ZALO_TOKEN || "").trim();
-  const apiBase = (process.env.ZALO_BOT_API_BASE || "https://bot-api.zalo.me")
+  const apiBase = (process.env.ZALO_BOT_API_BASE || DEFAULT_ZALO_API_BASE)
     .trim()
     .replace(/\/+$/, "");
 
@@ -155,7 +156,6 @@ async function sendZaloMessage(chatId, text) {
     }
     return true;
   } catch (e) {
-    // Lỗi mạng/DNS: log host đang dùng để debug, không làm crash webhook
     console.error(
       "[Zalo] sendMessage network error:",
       apiBase,
