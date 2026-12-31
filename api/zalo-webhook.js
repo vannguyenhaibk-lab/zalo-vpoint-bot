@@ -18,8 +18,13 @@ const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim(
 const ADMIN_SUPPORT_PHONE = (process.env.ADMIN_PHONE || "0888996866").trim();
 const VPOINT_UNIT_VND =
   Number(process.env.VPOINT_UNIT_VND) > 0 ? Number(process.env.VPOINT_UNIT_VND) : 1;
+
 const BUY_RATE_PCT = 97;
 const LARGE_AMOUNT = 100000;
+const PRICE_ASK_SELL_MIN = 50000;
+const SELL_MIN_PCT = 50;
+const SELL_MAX_PCT = 100;
+const BUY_MIN_PCT = 80;
 const MAX_UNKNOWN = 3;
 const MAX_VPOINT = 10000000;
 
@@ -30,6 +35,8 @@ const ASK_SIDE = "Dạ anh/chị đang muốn mua hay bán VPoint ạ?";
 const ASK_AMOUNT = "Dạ anh/chị đang có khoảng bao nhiêu VPoint ạ?";
 const ASK_PURPOSE = "Dạ anh/chị đang cần mua VPoint để làm gì ạ, mua xe hay đóng học ạ?";
 const ASK_AMOUNT_BUY = `Dạ anh/chị cho em biết khoảng bao nhiêu VPoint để em tính số tiền chuyển khoản theo giá mua ${BUY_RATE_PCT}% nhé ạ?`;
+const ASK_SELL_PRICE = "Dạ anh/chị muốn bán ở mức giá nào ạ, để em ghi nhận cho anh Hải?";
+const ASK_BUY_PRICE = "Dạ anh/chị muốn mua ở mức giá nào ạ, để em ghi nhận cho anh Hải?";
 const ADMIN_LINE = `anh Hải số ${ADMIN_SUPPORT_PHONE}`;
 const CONTACT_LINE = `Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} để chốt nhanh ạ.`;
 const RESOLUTION_LINE =
@@ -43,7 +50,12 @@ const NOTIFY_HANDLED = new Set([
   "VPOINT_CONTACT_ONLY",
   "VPOINT_HANDOFF",
   "VPOINT_HANDOFF_WAIT",
+  "VPOINT_PRICE_ESCALATE",
+  "VPOINT_BUY_PRICE_ESCALATE",
 ]);
+
+const QUOTED_STAGES = new Set([STAGE.SELL_QUOTED, STAGE.SELL_PRICE_ASK]);
+const BUY_PRICE_STAGES = new Set([STAGE.BUY_QUOTED, STAGE.BUY_ASK_AMOUNT, STAGE.BUY_PRICE_ASK]);
 
 // ---------- Regex (đã bỏ dấu) ----------
 
@@ -56,7 +68,6 @@ const SIDE_SHORT_SELL = /^(toi |minh |em )?ban( luon| di| nhe| nha| a)?$/;
 const SIDE_SHORT_BUY = /^(toi |minh |em )?mua( luon| di| nhe| nha| a)?$/;
 const SELL_STRONG_RE =
   /\b(thu mua|ben em mua|mua khong|co mua|doi tien|thanh ly|muon ban|can ban|dinh ban|toi ban|minh ban|em ban)\b/g;
-// "ban diem", "ban 15k", "ban ba nghin". Không tính "co ban", "ban khong", "ban cho".
 const SELL_WORD_RE = /(?<!co )\bban (?!khong\b|cho\b|sao\b)(\S+)/g;
 const BUY_STRONG_RE =
   /\b(muon mua|can mua|dinh mua|dat mua|mua them|mua gap|co ban|ban khong|ban sao)\b/g;
@@ -70,6 +81,10 @@ const HOW_RE = /giao dich|quy trinh|cach|lam sao|the nao|hinh thuc|chuyen truoc|
 const OTHER_SERVICE_RE = /vinschool|hoc phi|dong hoc|vinfast|vinmec/;
 const TRANSFER_RE = /(chuyen|gui|tang|sang ten)(?: (?:giup|cho|lai))* (\S+)/;
 const LEAD_RE = /\bchot\b|can gap|0\d{8,10}/;
+const SELL_COMPLAINT_RE =
+  /\b(thap qua|thap wa|thap hon|it qua|cao hon duoc|cao hon chut|tang gia|nang gia|nang len|tot hon|gia nao tot|mac sao thap|thap the)\b/;
+const BUY_COMPLAINT_RE =
+  /\b(dat qua|dat wa|dat hon|re hon|re chut|giam gia|giam chut|giam duoc|chiet khau|cao qua)\b/;
 
 const DIG = { mot: 1, hai: 2, ba: 3, bon: 4, tu: 4, nam: 5, lam: 5, sau: 6, bay: 7, tam: 8, chin: 9 };
 const NUM_WORDS = new Set([...Object.keys(DIG), "muoi", "chuc", "tram", "nghin", "ngan", "trieu"]);
@@ -109,6 +124,8 @@ const BANKS = [
 const PHONE_CAND_RE = /(?<!\d)(?:\+?84|0)\d(?:[\s.\-]?\d){8}(?!\d)/g;
 // Số tài khoản: 8 đến 19 chữ số liền nhau.
 const ACCOUNT_CAND_RE = /(?<!\d)\d{8,19}(?!\d)/g;
+const PCT_RE = /(\d{2,3}(?:[.,]\d{1,2})?)\s*(?:%|phan\s*tram)/;
+const PCT_REMOVE_RE = /\d{2,3}(?:[.,]\d{1,2})?\s*(?:%|phần\s*trăm|phan\s*tram)/gi;
 
 // ---------- Tiện ích văn bản ----------
 
@@ -120,12 +137,16 @@ function clone(s) {
   return { ...s, collected: { ...(s.collected || {}) } };
 }
 
-function normalizeText(s) {
+function stripAccents(s) {
   return String(s || "")
     .toLowerCase()
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
-    .replace(/đ/g, "d")
+    .replace(/đ/g, "d");
+}
+
+function normalizeText(s) {
+  return stripAccents(s)
     .replace(/[^a-z0-9\s]/g, " ")
     .replace(/\bvin\s+club\b/g, "vinclub")
     .replace(/\bv\s+(point|poin|poit|oint|pont|poi)\b/g, "vpoint")
@@ -166,7 +187,7 @@ function hasPointWord(norm) {
   return norm.split(" ").some(isPointToken);
 }
 
-// Đọc số viết bằng chữ (chuẩn hóa không dấu): "ba nghin", "nam chuc nghin", "ba tram muoi".
+// Đọc số viết bằng chữ (đã bỏ dấu): "ba nghin", "nam chuc nghin", "ba tram muoi".
 export function parseVietNumber(norm) {
   let total = 0;
   let cur = 0;
@@ -209,6 +230,7 @@ export function parseVietNumber(norm) {
 }
 
 // Số lượng VPoint trong đoạn văn. small = true thì nhận cả số 3 chữ số và số viết bằng chữ.
+// Chỉ đọc số tối đa 7 chữ số, nên số tài khoản (8 chữ số trở lên) không bị nhận nhầm.
 export function extractAmount(text, small) {
   const t = String(text || "")
     .toLowerCase()
@@ -218,7 +240,7 @@ export function extractAmount(text, small) {
   const k = t.match(/(\d+(?:\.\d+)?)\s*(k|nghìn|ngàn|nghin|ngan)\b/);
   if (k) return Math.round(parseFloat(k[1]) * 1000);
 
-  for (const raw of t.match(/\b\d{1,8}\b/g) || []) {
+  for (const raw of t.match(/\b\d{1,7}\b/g) || []) {
     const v = parseInt(raw, 10);
     if (raw.length === 4 && v >= 1900 && v <= 2100) continue;
     if (v > MAX_VPOINT) continue;
@@ -230,6 +252,26 @@ export function extractAmount(text, small) {
     if (w >= 10 && w <= MAX_VPOINT) return w;
   }
   return null;
+}
+
+// Mức giá khách nêu (ví dụ "95%", "95 phần trăm"). Trả về số nguyên hoặc null.
+export function extractPercent(text) {
+  const m = stripAccents(text).match(PCT_RE);
+  if (!m) return null;
+  return Math.round(parseFloat(m[1].replace(",", ".")));
+}
+
+// Bỏ phần mức giá khỏi tin, để không bị nhầm thành số lượng.
+export function removePercent(text) {
+  return String(text || "").replace(PCT_REMOVE_RE, " ");
+}
+
+function countDigits(text) {
+  return String(text || "").replace(/\D/g, "").length;
+}
+
+function wordCount(norm) {
+  return norm.split(" ").filter(Boolean).length;
 }
 
 // ---------- Số điện thoại, số tài khoản, ngân hàng ----------
@@ -250,7 +292,6 @@ function detectBankName(text) {
   return null;
 }
 
-// Tách số điện thoại, số tài khoản, tên ngân hàng. Trả về cả phần văn bản còn lại (stripped).
 export function extractContact(text, { excludeAmount = null, forceAccount = false } = {}) {
   const s = String(text || "");
 
@@ -324,7 +365,6 @@ function sellWordIndex(norm, loose) {
   return idx;
 }
 
-// Mua hay bán được nêu rõ trong tin này. Nếu có cả hai, lấy cách nói sau cùng (đổi ý).
 function detectExplicitSide(norm, ctx) {
   if (SIDE_SHORT_SELL.test(norm)) return "SELL";
   if (SIDE_SHORT_BUY.test(norm)) return "BUY";
@@ -343,7 +383,6 @@ function detectExplicitSide(norm, ctx) {
   return buyIdx > sellIdx ? "BUY" : "SELL";
 }
 
-// Mục đích mua: chỉ nhận khi chỉ nhắc đến một trong hai (xe hoặc đóng học).
 function detectBuyPurpose(norm) {
   const car = CAR_RE.test(norm);
   const school = SCHOOL_RE.test(norm);
@@ -368,7 +407,6 @@ function sellRate(qty) {
   return qty >= 10000 ? 92 : 90;
 }
 
-// Tín hiệu từ tin hiện tại, tính theo trạng thái đang có.
 function signalsOf(s, text, norm) {
   const pointWord = hasPointWord(norm);
   const active = isActive(s.stage);
@@ -389,9 +427,9 @@ function signalsOf(s, text, norm) {
 }
 
 function switchSide(s, side) {
-  s.side = side;
+  s.side = side === "SELL" ? "sell" : "buy";
   s.transaction_status = "open";
-  if (side === "sell") {
+  if (s.side === "sell") {
     s.stage = s.quantity != null ? STAGE.SELL_QUOTED : STAGE.SELL_ASK_AMOUNT;
   } else {
     s.stage = s.quantity != null
@@ -401,6 +439,26 @@ function switchSide(s, side) {
         : STAGE.BUY_ASK_PURPOSE;
   }
   return s;
+}
+
+function isPointTransfer(norm) {
+  const m = norm.match(TRANSFER_RE);
+  return Boolean(m && isPointToken(m[2]));
+}
+
+// Báo giá bán: quyết định giai đoạn tiếp theo. Tự hỏi mức giá khi bán từ 50k đến 100k.
+function sellQuoteIntent(s) {
+  s.stage = STAGE.SELL_QUOTED;
+  s.transaction_status = "quoted";
+  if (
+    s.quantity >= PRICE_ASK_SELL_MIN &&
+    s.quantity <= LARGE_AMOUNT &&
+    s.collected.price_wanted == null
+  ) {
+    s.stage = STAGE.SELL_PRICE_ASK;
+    return "VPOINT_PRICE_ASK";
+  }
+  return "VPOINT_PRICE";
 }
 
 // ---------- Ghi chú gửi anh Hải ----------
@@ -433,6 +491,7 @@ function settlementReport(s) {
     `• Số tài khoản: ${c.account || "chưa có"}`,
     `• Số VPoint: ${fmt(qty)}`,
     `• Giá bán: ${rate ? `${rate}%` : "trên 100k, anh Hải báo giá riêng"}`,
+    `• Mức khách mong muốn: ${c.price_wanted ? `${c.price_wanted}%` : "không nêu"}`,
     `• Số tiền dự kiến chuyển: ${payout !== null ? `${fmt(payout)}đ` : "anh Hải báo giá"}`,
     "",
     "Anh Hải kiểm tra và tiến hành chuyển tiền cho khách.",
@@ -441,11 +500,13 @@ function settlementReport(s) {
 
 function handoffNote(s, reason) {
   const side = s.side === "sell" ? "bán" : s.side === "buy" ? "mua" : "chưa rõ";
+  const want = s.collected.price_wanted;
   return [
     "[Khách cần anh Hải hỗ trợ trực tiếp]",
     `• Khách (chat_id): ${s.chat_id}`,
     `• Nhu cầu: ${side}`,
     `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : "chưa rõ"}`,
+    `• Mức khách mong muốn: ${want ? `${want}%` : "chưa có"}`,
     `• Số điện thoại: ${s.collected.phone || "chưa có"}`,
     `• Lý do: ${reason}`,
   ].join("\n");
@@ -476,15 +537,96 @@ function finish(intent, s, forward, unknownHit) {
   return result(intent, s, forward);
 }
 
+function escalateSell(s, reason) {
+  s.stage = STAGE.HANDOFF;
+  s.transaction_status = "handoff";
+  return { intent: "VPOINT_PRICE_ESCALATE", forward: [handoffNote(s, reason)] };
+}
+
+function escalateBuy(s, want) {
+  s.stage = STAGE.HANDOFF;
+  s.transaction_status = "handoff";
+  return {
+    intent: "VPOINT_BUY_PRICE_ESCALATE",
+    forward: [handoffNote(s, `khách muốn mua ${want}%, thấp hơn mức bot báo ${BUY_RATE_PCT}%`)],
+  };
+}
+
+// Xử lý mức giá khách nêu và phàn nàn về giá. Trả về null nếu không liên quan đến giá.
+function priceRoute(s, pct, norm, sig) {
+  if (sig.contact.any) return null;
+
+  if (s.side === "sell") {
+    const pending = sig.amount !== null && s.collected.price_pending ? s.collected.price_pending : null;
+    const want = pct ?? pending;
+
+    if (want !== null && want >= SELL_MIN_PCT && want <= SELL_MAX_PCT) {
+      if (sig.amount !== null) s.quantity = sig.amount;
+      s.collected.price_wanted = want;
+      s.price_interest = want;
+      if (s.quantity == null) {
+        // Khách nêu mức trước khi có số lượng: nhớ lại, đánh giá khi có số.
+        s.collected.price_pending = want;
+        return null;
+      }
+      delete s.collected.price_pending;
+      if (s.quantity > LARGE_AMOUNT) return escalateSell(s, "số lượng trên 100k, cần anh Hải báo giá");
+
+      const quoted = sellRate(s.quantity);
+      if (want <= quoted) {
+        s.stage = STAGE.SELL_COLLECT;
+        s.transaction_status = "collecting";
+        return { intent: "VPOINT_PRICE_ACCEPT", forward: [] };
+      }
+      return escalateSell(s, `khách muốn ${want}%, bot đang báo ${quoted}%`);
+    }
+
+    if (
+      pct === null &&
+      sig.amount === null &&
+      s.quantity != null &&
+      s.quantity <= LARGE_AMOUNT &&
+      QUOTED_STAGES.has(s.stage) &&
+      SELL_COMPLAINT_RE.test(norm)
+    ) {
+      s.stage = STAGE.SELL_PRICE_ASK;
+      return { intent: "VPOINT_PRICE_COMPLAIN", forward: [] };
+    }
+    return null;
+  }
+
+  if (s.side === "buy") {
+    const want = pct;
+    if (want !== null && want >= BUY_MIN_PCT && want <= 100) {
+      if (sig.amount !== null) s.quantity = sig.amount;
+      s.collected.price_wanted = want;
+      s.price_interest = want;
+      if (want < BUY_RATE_PCT) return escalateBuy(s, want);
+      s.transaction_status = "quoted";
+      s.stage = s.quantity != null ? STAGE.BUY_QUOTED : STAGE.BUY_ASK_AMOUNT;
+      return { intent: "VPOINT_BUY_PRICE_ACCEPT", forward: [] };
+    }
+
+    if (pct === null && sig.amount === null && BUY_COMPLAINT_RE.test(norm) && BUY_PRICE_STAGES.has(s.stage)) {
+      s.stage = STAGE.BUY_PRICE_ASK;
+      return { intent: "VPOINT_BUY_PRICE_ASK", forward: [] };
+    }
+    return null;
+  }
+
+  return null;
+}
+
 // Quyết định intent và trạng thái tiếp theo cho một tin nhắn. Không gọi DB, dễ kiểm thử.
 export async function decide(st0, text, hasMedia, history = []) {
-  const now = new Date().toISOString();
   const chatId = st0.chat_id;
-  const norm0 = normalizeText(text);
+  const pct = extractPercent(text);
+  const body = pct !== null ? removePercent(text) : String(text || "");
+  const norm0 = normalizeText(body);
 
   if (hasMedia && !text) return result("MEDIA_RECEIPT", clone(st0));
 
-  let sig = signalsOf(st0, text, norm0);
+  let sig = signalsOf(st0, body, norm0);
 
   // 1. Khách quay lại sau hơn 7 ngày: hỏi xác nhận trước khi tiếp tục.
   if (isStale(st0) && isActive(st0.stage) && st0.stage !== STAGE.RESUME && !sig.hasSignal) {
@@ -506,9 +648,8 @@ export async function decide(st0, text, hasMedia, history = []) {
       s.side = s.collected.resume_side ?? s.side;
       delete s.collected.resume_stage;
       delete s.collected.resume_side;
-      s.updated_at = now;
     }
-    sig = signalsOf(s, text, norm0);
+    sig = signalsOf(s, body, norm0);
   }
 
   // 3. Đã chuyển anh Hải: chỉ ghi nhận thông tin, không tự báo giá.
@@ -522,7 +663,7 @@ export async function decide(st0, text, hasMedia, history = []) {
     );
   }
 
-  // 4. Khách hủy hoặc thoát luồng (không kèm số lượng hay phương án mới).
+  // 4. Khách hủy hoặc thoát luồng.
   if (isActive(s.stage) && CANCEL_RE.test(norm0) && !sig.explicit && !sig.contact.any && sig.amount === null) {
     s.stage = STAGE.CLOSED;
     s.transaction_status = "closed";
@@ -531,11 +672,18 @@ export async function decide(st0, text, hasMedia, history = []) {
 
   if (TRANSFER_RE.test(norm0) && isPointTransfer(norm0)) return finish("VPOINT_TRANSFER", s, [], false);
 
-  if (HOW_RE.test(norm0) && !OTHER_SERVICE_RE.test(norm0) && !sig.contact.any && sig.amount === null && !sig.explicit) {
+  if (
+    HOW_RE.test(norm0) &&
+    !OTHER_SERVICE_RE.test(norm0) &&
+    !MONEY_RE.test(norm0) &&
+    !sig.contact.any &&
+    sig.amount === null &&
+    !sig.explicit &&
+    countDigits(body) < 6
+  ) {
     return finish("VPOINT_HOW_TO", s, [], false);
   }
 
-  // Hỏi về dịch vụ khác trong lúc đang có luồng: trả lời, giữ nguyên luồng.
   const svc = serviceIntent(norm0);
   if (svc && !sig.explicit && !sig.contact.any && sig.amount === null && !sig.pointWord) {
     return finish(svc, s, [], false);
@@ -546,19 +694,27 @@ export async function decide(st0, text, hasMedia, history = []) {
   // Đã kết thúc luồng cũ mà khách bắt đầu việc mới: làm mới trạng thái.
   if (s.stage === STAGE.CLOSED && (sig.explicit || sig.amount !== null || sig.pointWord)) {
     s = freshState(chatId);
-    sig = signalsOf(s, text, norm0);
+    sig = signalsOf(s, body, norm0);
   }
 
-  // 5. Áp dụng tín hiệu: đổi phía, số lượng, thông tin liên hệ.
+  // 5. Mức giá khách nêu hoặc phàn nàn về giá.
+  const pr = priceRoute(s, pct, norm0, sig);
+  if (pr) return finish(pr.intent, s, pr.forward, false);
+
+  // 6. Áp dụng tín hiệu: đổi phía, số lượng, thông tin liên hệ.
   const prevStage = s.stage;
   let switched = false;
-  if (sig.explicit && sig.explicit !== s.side) {
-    s = switchSide(s, sig.explicit);
-    switched = true;
+  if (sig.explicit) {
+    const side = sig.explicit === "SELL" ? "sell" : "buy";
+    if (side !== s.side) {
+      s = switchSide(s, sig.explicit);
+      switched = true;
+    }
   }
 
-  const amountApplied = sig.amount !== null;
-  if (amountApplied) s.quantity = sig.amount;
+  const amountNow = sig.amount;
+  const amountApplied = amountNow !== null;
+  if (amountApplied) s.quantity = amountNow;
 
   const contactChanged = sig.contact.any ? mergeContact(s, sig.contact) : false;
   const yes = isYes(norm0);
@@ -566,15 +722,14 @@ export async function decide(st0, text, hasMedia, history = []) {
   let intent = null;
   let unknownHit = false;
 
-  // 6. Khách bán.
+  // 7. Khách bán.
   if (s.side === "sell") {
     if (s.quantity == null) {
+      s.stage = STAGE.SELL_ASK_AMOUNT;
       if (sig.contact.any) {
-        s.stage = STAGE.SELL_ASK_AMOUNT;
         intent = "VPOINT_CONTACT_ONLY";
         if (contactChanged) forward.push(contactNote(chatId, s, sig.contact));
       } else {
-        s.stage = STAGE.SELL_ASK_AMOUNT;
         intent = "VPOINT_SELL_ASK_AMOUNT";
         unknownHit = prevStage === STAGE.SELL_ASK_AMOUNT && !sig.hasSignal;
       }
@@ -584,7 +739,6 @@ export async function decide(st0, text, hasMedia, history = []) {
         const wasDone = prevStage === STAGE.SELL_DONE;
         s.stage = STAGE.SELL_DONE;
         s.transaction_status = "done";
-        s.price_interest = sellRate(s.quantity);
         if (!wasDone || contactChanged) {
           intent = "VPOINT_BANK_INFO";
           forward.push(settlementReport(s));
@@ -594,20 +748,19 @@ export async function decide(st0, text, hasMedia, history = []) {
       } else {
         s.stage = STAGE.SELL_COLLECT;
         s.transaction_status = "collecting";
-        s.price_interest = sellRate(s.quantity);
         intent = "VPOINT_SELL_PAYMENT";
         if (contactChanged) forward.push(contactNote(chatId, s, sig.contact));
       }
     } else if (amountApplied || switched) {
-      s.stage = STAGE.SELL_QUOTED;
-      s.transaction_status = "quoted";
-      s.price_interest = sellRate(s.quantity);
-      intent = "VPOINT_PRICE";
-    } else if (prevStage === STAGE.SELL_QUOTED) {
+      intent = sellQuoteIntent(s);
+    } else if (QUOTED_STAGES.has(prevStage)) {
       if (yes) {
         s.stage = STAGE.SELL_COLLECT;
         s.transaction_status = "collecting";
         intent = "VPOINT_SELL_PAYMENT";
+      } else if (prevStage === STAGE.SELL_PRICE_ASK) {
+        intent = "VPOINT_PRICE_COMPLAIN";
+        unknownHit = !sig.hasSignal;
       } else {
         intent = "VPOINT_PRICE";
         unknownHit = !sig.hasSignal;
@@ -617,13 +770,10 @@ export async function decide(st0, text, hasMedia, history = []) {
     } else if (prevStage === STAGE.SELL_DONE) {
       intent = "VPOINT_DONE_REPEAT";
     } else {
-      s.stage = STAGE.SELL_QUOTED;
-      s.transaction_status = "quoted";
-      s.price_interest = sellRate(s.quantity);
-      intent = "VPOINT_PRICE";
+      intent = sellQuoteIntent(s);
     }
 
-    // 7. Khách mua.
+    // 8. Khách mua.
   } else if (s.side === "buy") {
     const purpose = detectBuyPurpose(norm0);
     if (purpose) s.collected.purpose = purpose === "VPOINT_BUY_CAR" ? "xe" : "đóng học";
@@ -631,10 +781,12 @@ export async function decide(st0, text, hasMedia, history = []) {
     if (sig.contact.any) {
       intent = "VPOINT_CONTACT_ONLY";
       if (contactChanged) forward.push(contactNote(chatId, s, sig.contact));
+    } else if (prevStage === STAGE.BUY_PRICE_ASK && amountNow === null && !purpose) {
+      intent = "VPOINT_BUY_PRICE_ASK";
+      unknownHit = !sig.hasSignal;
     } else if (s.quantity != null) {
       s.stage = STAGE.BUY_QUOTED;
       s.transaction_status = "quoted";
-      s.price_interest = BUY_RATE_PCT;
       intent = "VPOINT_BUY_PRICE";
     } else if (MONEY_RE.test(norm0)) {
       s.stage = STAGE.BUY_ASK_AMOUNT;
@@ -654,13 +806,13 @@ export async function decide(st0, text, hasMedia, history = []) {
       intent = "VPOINT_BUY_ASK";
     }
 
-    // 8. Chưa rõ mua hay bán.
+    // 9. Chưa rõ mua hay bán.
   } else {
     if (sig.contact.any) {
       s.stage = STAGE.SIDE_ASK;
       intent = "VPOINT_CONTACT_ONLY";
       if (contactChanged) forward.push(contactNote(chatId, s, sig.contact));
-    } else if (sig.pointWord || sig.amount !== null) {
+    } else if (sig.pointWord || amountNow !== null) {
       s.stage = STAGE.SIDE_ASK;
       intent = "VPOINT_SIDE_ASK";
     } else if (svc) {
@@ -672,9 +824,7 @@ export async function decide(st0, text, hasMedia, history = []) {
       if (label === "SELL") {
         s.side = "sell";
         if (s.quantity != null) {
-          s.stage = STAGE.SELL_QUOTED;
-          s.price_interest = sellRate(s.quantity);
-          intent = "VPOINT_PRICE";
+          intent = sellQuoteIntent(s);
         } else {
           s.stage = STAGE.SELL_ASK_AMOUNT;
           intent = "VPOINT_SELL_ASK_AMOUNT";
@@ -698,13 +848,7 @@ export async function decide(st0, text, hasMedia, history = []) {
   return finish(intent, s, forward, unknownHit);
 }
 
-// Chuyển điểm cho người khác: "chuyển điểm", "gửi vpoint"... (không phải "chuyển khoản").
-function isPointTransfer(norm) {
-  const m = norm.match(TRANSFER_RE);
-  return Boolean(m && isPointToken(m[2]));
-}
-
-// ---------- Phân loại bằng AI (khi luật không khớp) ----------
+// ---------- Gọi AI (chỉ khi luật không khớp) ----------
 
 async function classifyWithAI(text, history) {
   const recent = history
@@ -831,6 +975,10 @@ function withResolution(reply) {
   return `${s}\n\n${RESOLUTION_LINE}`;
 }
 
+function sellQuoteLine(qty) {
+  return `Dạ với ${fmt(qty)} VPoint, mức giá hiện tại là ${sellRate(qty)}% ạ.`;
+}
+
 function sellQuote(qty) {
   if (qty == null) return ASK_AMOUNT;
   if (qty > LARGE_AMOUNT) {
@@ -839,7 +987,7 @@ function sellQuote(qty) {
       `Anh/chị để lại số điện thoại để anh Hải gọi báo giá chi tiết, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
     );
   }
-  return `Dạ với ${fmt(qty)} VPoint, mức giá hiện tại là ${sellRate(qty)}% ạ. Anh/chị đồng ý bán thì cho em biết nhé ạ.`;
+  return `${sellQuoteLine(qty)} Anh/chị đồng ý bán thì cho em biết nhé ạ.`;
 }
 
 function buyQuote(qty) {
@@ -868,7 +1016,6 @@ function purposeAck(label) {
   );
 }
 
-// Câu hỏi còn thiếu, theo phía và giai đoạn hiện tại (không có tiền tố "Dạ").
 function nextQuestion(s) {
   if (s.side === "sell") {
     if (s.quantity == null) return ASK_AMOUNT;
@@ -954,59 +1101,114 @@ async function buildGeneralReply(text, history, isFirst, intent) {
 async function buildReply(r, { text, history, isFirst }) {
   const s = r.next;
   const g = (x) => (isFirst ? `${GREETING}\n\n${x}` : x);
+  const wanted = s.collected.price_wanted;
 
   switch (r.intent) {
     case "MEDIA_RECEIPT":
       return "Dạ em đã nhận ảnh VinClub/tệp đính kèm. Anh/chị cho em biết số VPoint cụ thể để em báo giá nhé ạ.";
+
     case "VPOINT_SIDE_ASK":
       return g(ASK_SIDE);
+
     case "VPOINT_SELL_ASK_AMOUNT":
       return g(ASK_AMOUNT);
+
     case "VPOINT_PRICE":
       return g(sellQuote(s.quantity));
+
+    case "VPOINT_PRICE_ASK":
+      return g(`${sellQuoteLine(s.quantity)} ${ASK_SELL_PRICE}`);
+
+    case "VPOINT_PRICE_COMPLAIN":
+      return g(ASK_SELL_PRICE);
+
+    case "VPOINT_PRICE_ACCEPT":
+      return g(
+        `Dạ mức bên em áp dụng là ${sellRate(s.quantity)}%, đáp ứng được mong muốn ${wanted}% của anh/chị ạ. ` +
+          paymentAsk(s).replace(/^Dạ /, "")
+      );
+
+    case "VPOINT_PRICE_ESCALATE":
+      return g(
+        `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị và chuyển anh Hải xem xét ạ. ` +
+          `Anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} để chốt nhanh ạ.`
+      );
+
     case "VPOINT_SELL_PAYMENT":
       return paymentAsk(s);
+
     case "VPOINT_BANK_INFO":
       return (
         "Dạ em đã ghi nhận đầy đủ thông tin của anh/chị và chuyển cho A Hải ạ. " +
         `A Hải sẽ liên hệ anh/chị sớm nhất. Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} nhé ạ.`
       );
+
     case "VPOINT_DONE_REPEAT":
       return "Dạ em đã có đủ thông tin của anh/chị, A Hải sẽ liên hệ anh/chị sớm nhất ạ. Anh/chị cần thêm gì cứ nhắn em nhé.";
+
     case "VPOINT_CONTACT_ONLY": {
       const got = "Dạ em đã ghi nhận số điện thoại của anh/chị và gửi cho anh Hải rồi ạ. ";
       const next = s.side ? nextQuestion(s) : ASK_SIDE;
       return g(got + next.replace(/^Dạ /, ""));
     }
+
     case "VPOINT_BUY_ASK":
       return g(ASK_PURPOSE);
+
     case "VPOINT_BUY_CAR":
       return g(purposeAck("để mua xe"));
+
     case "VPOINT_BUY_SCHOOL":
       return g(purposeAck("để đóng học"));
+
     case "VPOINT_BUY_OTHER":
       return g(purposeAck(""));
+
     case "VPOINT_BUY_ASK_AMOUNT":
       return g(ASK_AMOUNT_BUY);
+
     case "VPOINT_BUY_PRICE":
       return g(buyQuote(s.quantity));
+
+    case "VPOINT_BUY_PRICE_ASK":
+      return g(ASK_BUY_PRICE);
+
+    case "VPOINT_BUY_PRICE_ACCEPT":
+      return g(
+        `Dạ mức bên em áp dụng là ${BUY_RATE_PCT}%, đáp ứng được mong muốn ${wanted}% của anh/chị ạ. ` +
+          (s.quantity != null ? buyQuote(s.quantity) : ASK_AMOUNT_BUY).replace(/^Dạ /, "")
+      );
+
+    case "VPOINT_BUY_PRICE_ESCALATE":
+      return g(
+        `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị và chuyển anh Hải xem xét ạ. ` +
+          `Anh/chị liên hệ trực tiếp ${ADMIN_LINE} để được báo giá chi tiết nhé ạ.`
+      );
+
     case "VPOINT_HOW_TO":
       return `Dạ bên em hỗ trợ chuyển khoản trước ạ. ${nextQuestion(s)}`;
+
     case "VPOINT_TRANSFER":
       return (
         `Dạ, để chuyển điểm anh/chị vui lòng liên hệ số ${ADMIN_SUPPORT_PHONE} ` +
         "(số Anh Hải hỗ trợ giao dịch) để được hỗ trợ trực tiếp ạ."
       );
+
     case "VPOINT_CLOSE":
       return `Dạ vâng ạ, khi nào anh/chị cần thì nhắn em nhé. Nếu cần gấp, anh/chị liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+
     case "VPOINT_RESUME_ASK":
       return resumeAsk(s);
+
     case "VPOINT_HANDOFF":
       return g(handoffReply(s, true));
+
     case "VPOINT_HANDOFF_WAIT":
       return handoffReply(s, false);
+
     case "GENERAL_THANKS":
       return g("Dạ không có gì ạ. Anh/chị cần thêm gì cứ nhắn em nhé ạ.");
+
     default:
       return withResolution(await buildGeneralReply(text, history, isFirst, r.intent));
   }
