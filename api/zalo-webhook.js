@@ -5,6 +5,7 @@ import {
   enforcePronouns,
   ensureConversation,
   fetchWithTimeout,
+  forwardToAdmin,
   getHeader,
   getSupabaseConfig,
   logAndNotify,
@@ -13,62 +14,312 @@ import {
 } from "../lib/core.js";
 
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
+const ADMIN_SUPPORT_PHONE = (process.env.ADMIN_PHONE || "0888996866").trim();
 
 const PRONOUN_RULE =
   'Xưng "em" và gọi khách là "anh/chị". Tuyệt đối không dùng "bạn", "bác", "mình", "tôi".';
 
-function extractZaloMessage(payload) {
-  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
-  const messageObj = data?.message || payload?.message || {};
-  const senderObj = data?.sender || payload?.sender || messageObj?.from || {};
+const FALLBACK_GENERAL = "Dạ em đã nhận tin nhắn, A Hải sẽ phản hồi anh/chị sớm nhất ạ.";
 
-  const text =
-    messageObj?.text ??
-    messageObj?.msg ??
-    messageObj?.caption ??
-    data?.text ??
-    payload?.text ??
-    "";
+// Nhãn Gemini trả về -> intent nội bộ
+const AI_LABEL_TO_INTENT = {
+  SELL: "VPOINT_PRICE",
+  PRICE: "VPOINT_PRICE",
+  BUY: "VPOINT_BUY_ASK",
+  TRANSFER: "VPOINT_TRANSFER",
+  OTHER: "GENERAL",
+};
 
-  const chatId =
-    messageObj?.chat?.id ??
-    senderObj?.id ??
-    data?.chat_id ??
-    data?.user_id ??
-    payload?.chat_id ??
-    payload?.user_id ??
-    "";
+// ---------- Chuẩn hóa và so khớp mờ (chịu sai chính tả, không dấu) ----------
 
-  const messageId =
-    messageObj?.message_id ??
-    messageObj?.id ??
-    data?.message_id ??
-    data?.id ??
-    payload?.message_id ??
-    payload?.event_id ??
-    "";
-
-  const attachments = Array.isArray(messageObj?.attachments)
-    ? messageObj.attachments
-    : Array.isArray(data?.attachments)
-      ? data.attachments
-      : [];
-
-  const msgType = String(
-    messageObj?.msg_type || data?.msg_type || payload?.event_name || "text"
-  ).toLowerCase();
-
-  const hasMedia =
-    attachments.length > 0 || /photo|image|sticker|file|media|audio|video/.test(msgType);
-
-  return {
-    text: String(text || "").trim(),
-    chatId: String(chatId || "").trim(),
-    messageId: String(messageId || "").trim(),
-    msgType,
-    hasMedia,
-  };
+// Bỏ dấu, đổi đ -> d, bỏ ký tự đặc biệt, gộp các cụm viết tắt phổ biến.
+function normalizeText(s) {
+  return String(s || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\bvin\s+club\b/g, "vinclub")
+    .replace(/\bv\s+(point|poin|poit|oint|pont|poi)\b/g, "vpoint")
+    .replace(/\s+/g, " ")
+    .trim();
 }
+
+// Gộp chữ cái lặp: "vpooint" -> "vpoint", "diemm" -> "diem".
+function squeeze(s) {
+  return String(s || "").replace(/(.)\1+/g, "$1");
+}
+
+// Khoảng cách chỉnh sửa (Levenshtein) giữa hai chuỗi.
+function editDistance(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (!m) return n;
+  if (!n) return m;
+
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const cur = [i];
+    for (let j = 1; j <= n; j++) {
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
+    }
+    prev = cur;
+  }
+  return prev[n];
+}
+
+// Một từ có phải là cách viết (đúng hoặc sai) của VPoint / VinClub / điểm không.
+// "diem" chỉ khớp chính xác để tránh nhầm với "điện" (điện thoại).
+function isPointToken(tok) {
+  const s = squeeze(tok);
+  if (s === "diem") return true;
+  if (s.length >= 5 && editDistance(s, "vpoint") <= 2) return true;
+  if (s.length >= 5 && editDistance(s, "vincub") <= 1) return true;
+  return false;
+}
+
+function hasPointWord(norm) {
+  return norm.split(" ").some(isPointToken);
+}
+
+function countDigits(text) {
+  return String(text || "").replace(/\D/g, "").length;
+}
+
+// Tách số lượng VPoint từ tin gốc. Hỗ trợ: "10k", "1.5k", "10,000", "10.000", "10000".
+// Bỏ qua năm 1900-2100.
+function extractVPointAmount(text) {
+  let t = String(text || "").toLowerCase();
+
+  t = t.replace(/(\d)[.,](?=\d{3}\b)/g, "$1"); // "10,000" / "10.000" -> "10000"
+  t = t.replace(/,/g, "."); // "1,5k" -> "1.5k"
+
+  const kMatch = t.match(/(\d+(?:\.\d+)?)\s*(k|nghìn|ngàn|nghin|ngan)\b/);
+  if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
+
+  const numMatches = t.match(/\b\d{3,7}\b/g) || [];
+  for (const raw of numMatches) {
+    const val = parseInt(raw, 10);
+    const isYear = raw.length === 4 && val >= 1900 && val <= 2100;
+    if (isYear) continue;
+    if (val >= 1000) return val;
+  }
+  return null;
+}
+
+// ---------- Nhận diện ý định ----------
+
+// Khách đang muốn chuyển điểm cho người khác.
+function isTransfer(norm) {
+  const m = norm.match(/(chuyen|gui|tang|sang ten)(?: (?:giup|cho|lai))* (\S+)/);
+  return Boolean(m && isPointToken(m[2]));
+}
+
+const CANCEL_RE = /\b(thoi|khong ban|khong mua|de sau|huy|khoi)\b/;
+
+// Xác nhận ngắn gọn sau khi bot đã báo giá (ok, chốt, đồng ý...).
+function isConfirmation(norm) {
+  if (norm.length > 60) return false;
+  if (/\b(cam on|thanks|thank)\b/.test(norm)) return false;
+  return /\b(dong y|chot|ban luon|ban di|ok|oke|okie|okay|vang|duoc|uh|ung|da)\b/.test(norm);
+}
+
+const CAR_RE = /\bxe\b|vinfast|\bvf\s*\d|\boto\b|\bo to\b/;
+const SCHOOL_RE = /\bhoc\b|vinschool|truong|con em|hoc phi/;
+
+// Mục đích mua: chỉ trả về khi chỉ nhắc đến một trong hai (xe hoặc đóng học).
+function detectBuyPurpose(norm) {
+  const car = CAR_RE.test(norm);
+  const school = SCHOOL_RE.test(norm);
+  if (car && !school) return "VPOINT_BUY_CAR";
+  if (school && !car) return "VPOINT_BUY_SCHOOL";
+  return null;
+}
+
+// Khách hỏi mua VPoint từ shop. Phải có từ liên quan đến điểm.
+const BUY_PHRASE_RE =
+  /\b(muon mua|can mua|dinh mua|dat mua|mua them|mua gap|mua khong|mua sao|co mua|co ban)\b/;
+const BUY_ACCENT_RE = /(có bán|bán không|bán sao|bán cho|có mua|mua không)/;
+
+function isBuyIntent(raw, norm, pointWord) {
+  if (!pointWord) return false;
+  if (BUY_PHRASE_RE.test(norm)) return true;
+  if (BUY_ACCENT_RE.test(raw)) return true;
+  // "mua" đứng riêng, không phải "thu mua" hay "bên em mua" (là khách bán).
+  if (/(?<!thu )(?<!ben em )\bmua\b/.test(norm)) return true;
+  return false;
+}
+
+// Khách muốn bán điểm cho shop.
+const SELL_PHRASE_RE = /\b(thanh ly|doi tien|thu mua|ben em mua)\b/;
+
+function isSellIntent(raw, norm, pointWord, amount) {
+  if (SELL_PHRASE_RE.test(norm)) return true;
+  // "bán" có dấu: là động từ bán khi có nhắc điểm hoặc số lượng.
+  if (/bán/.test(raw) && (pointWord || amount !== null)) return true;
+  // "ban" không dấu: chỉ là động từ bán khi theo sau là từ về điểm hoặc số.
+  // Tránh nhầm với "bạn" (bạn đi, bạn có...).
+  const m = norm.match(/\bban (\S+)/);
+  if (m && (isPointToken(m[1]) || /^\d/.test(m[1]))) return true;
+  return false;
+}
+
+// Luật từ khóa. Trả về intent nếu khớp, null nếu chưa chắc (để AI phân loại).
+function detectIntentByRules(text, hasMedia, history) {
+  if (hasMedia && !text) return "MEDIA_RECEIPT";
+
+  const raw = String(text || "").toLowerCase();
+  const norm = normalizeText(text);
+  const last = history?.[history.length - 1];
+  const lastIntent = last?.intent || "";
+  const amount = extractVPointAmount(text);
+  const pointWord = hasPointWord(norm);
+
+  if (isTransfer(norm)) return "VPOINT_TRANSFER";
+
+  // Đang chờ khách gửi thông tin thanh toán (khách bán điểm).
+  if (lastIntent === "VPOINT_SELL_PAYMENT" && !CANCEL_RE.test(norm)) {
+    return countDigits(text) >= 9 ? "VPOINT_BANK_INFO" : "VPOINT_SELL_PAYMENT";
+  }
+
+  // Đang chờ khách trả lời mục đích mua (xe hay đóng học).
+  if (lastIntent === "VPOINT_BUY_ASK" && !CANCEL_RE.test(norm)) {
+    const purpose = detectBuyPurpose(norm);
+    if (purpose) return purpose;
+  }
+
+  // Khách hỏi mua: nếu đã nói mục đích thì trả lời luôn, chưa thì hỏi.
+  if (isBuyIntent(raw, norm, pointWord)) {
+    return detectBuyPurpose(norm) || "VPOINT_BUY_ASK";
+  }
+
+  // Bot vừa báo giá bán (có %), khách xác nhận -> xin thông tin thanh toán.
+  const lastQuoted = lastIntent === "VPOINT_PRICE" && /%/.test(last?.reply_text || "");
+  if (lastQuoted && amount === null && isConfirmation(norm)) return "VPOINT_SELL_PAYMENT";
+
+  if (isSellIntent(raw, norm, pointWord, amount)) return "VPOINT_PRICE";
+
+  if (pointWord) return "VPOINT_PRICE";
+
+  if (/vinschool|hoc phi|dong hoc|bien lai/.test(norm)) return "VINSCHOOL";
+  if (/vinfast|voucher xe|mua xe|\bvf\s*\d/.test(norm)) return "VINFAST";
+  if (/vinmec|goi kham|kham benh|the suc khoe/.test(norm)) return "VINMEC";
+  if (/uy tin|an toan|cach giao dich|quy trinh|chuyen khoan/.test(norm)) return "TRUST_PROCESS";
+  if (/\bgia\b/.test(norm)) return "VPOINT_PRICE";
+  if (/\bchot\b|\bmua\b|can gap|0\d{8,10}/.test(norm)) return "LEAD";
+
+  // Khách đang trong luồng báo giá và vừa đưa số lượng.
+  if ((lastIntent === "VPOINT_PRICE" || lastIntent === "FOLLOWUP_1") && amount !== null) {
+    return "VPOINT_PRICE";
+  }
+
+  return null;
+}
+
+// ---------- Gọi AI ----------
+
+// Gemini phân loại khi luật không khớp. Lỗi thì coi như OTHER.
+async function classifyWithAI(text, history) {
+  const recent = history
+    .slice(-2)
+    .map((r) => `Khách: ${r.user_text || ""} | Bot: ${r.reply_text || ""}`)
+    .join("\n");
+
+  const prompt =
+    `Phân loại tin nhắn khách trong dịch vụ VPoint (VinClub) qua Zalo.\n` +
+    `Khách có thể viết sai chính tả, viết không dấu hoặc viết tắt (ví dụ: vpoin, vpiont, vpont, ` +
+    `diem, ban, mua, ck). Hãy hiểu theo ý nghĩa thực tế.\n` +
+    `Chỉ trả về đúng một nhãn trong: SELL, BUY, TRANSFER, PRICE, OTHER.\n` +
+    `- SELL: khách có ý định bán/đổi VPoint cho shop (nói gián tiếp cũng tính).\n` +
+    `- BUY: khách muốn mua VPoint từ shop.\n` +
+    `- TRANSFER: khách muốn chuyển/tặng điểm cho người khác.\n` +
+    `- PRICE: khách hỏi giá/tỷ giá nhưng chưa rõ mua hay bán.\n` +
+    `- OTHER: nội dung khác (không liên quan đến VPoint).\n` +
+    (recent ? `Ngữ cảnh:\n${recent}\n` : "") +
+    `Tin khách: "${text}"\nNhãn:`;
+
+  try {
+    const raw = await callGemini(prompt, {
+      temperature: 0,
+      maxOutputTokens: 30,
+      timeoutMs: 4000,
+    });
+    const m = String(raw).toUpperCase().match(/\b(SELL|BUY|TRANSFER|PRICE|OTHER)\b/);
+    return m ? m[1] : "OTHER";
+  } catch {
+    return "OTHER";
+  }
+}
+
+function isPriceReplyConsistent(geminiText, amount, rateLabel) {
+  if (!geminiText || !amount) return false;
+  if (!geminiText.includes(rateLabel)) return false;
+  const numbers = (geminiText.match(/\d[\d.,]*/g) || []).map((n) =>
+    n.replace(/[.,]/g, "")
+  );
+  return numbers.includes(String(amount));
+}
+
+async function callGemini(
+  promptText,
+  { temperature = 0.4, maxOutputTokens = 500, timeoutMs = TIMEOUT.gemini } = {}
+) {
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
+  if (!apiKey) throw new Error("Missing GEMINI_API_KEY");
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    GEMINI_MODEL
+  )}:generateContent`;
+
+  const response = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: promptText }] }],
+        generationConfig: { temperature, maxOutputTokens },
+      }),
+    },
+    timeoutMs
+  );
+
+  const rawText = await response.text();
+  if (!response.ok) {
+    console.error("[Gemini] HTTP error:", response.status, rawText.slice(0, 400));
+    throw new Error(`Gemini HTTP ${response.status}`);
+  }
+
+  let data = null;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    data = null;
+  }
+
+  const candidate = data?.candidates?.[0];
+  if (candidate?.finishReason && candidate.finishReason !== "STOP") {
+    console.warn("[Gemini] finishReason:", candidate.finishReason);
+    return "";
+  }
+
+  return (
+    candidate?.content?.parts
+      ?.map((p) => p?.text || "")
+      .join("")
+      .trim() || ""
+  );
+}
+
+// ---------- Lịch sử ----------
 
 async function isDuplicateMessage(messageId) {
   if (!messageId) return false;
@@ -127,142 +378,179 @@ function findPreviousPriceQuote(history) {
   return null;
 }
 
-// Hỗ trợ: "10k", "1.5k", "10,000", "10.000", "10000". Bỏ qua năm 1900-2100.
-function extractVPointAmount(text) {
-  let t = String(text || "").toLowerCase();
+// ---------- Trả lời ----------
 
-  t = t.replace(/(\d)[.,](?=\d{3}\b)/g, "$1"); // "10,000" / "10.000" -> "10000"
-  t = t.replace(/,/g, "."); // "1,5k" -> "1.5k"
+function extractZaloMessage(payload) {
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+  const messageObj = data?.message || payload?.message || {};
+  const senderObj = data?.sender || payload?.sender || messageObj?.from || {};
 
-  const kMatch = t.match(/(\d+(?:\.\d+)?)\s*(k|nghìn|ngàn)\b/);
-  if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
+  const text =
+    messageObj?.text ??
+    messageObj?.msg ??
+    messageObj?.caption ??
+    data?.text ??
+    payload?.text ??
+    "";
 
-  const numMatches = t.match(/\b\d{3,7}\b/g) || [];
-  for (const raw of numMatches) {
-    const val = parseInt(raw, 10);
-    const isYear = raw.length === 4 && val >= 1900 && val <= 2100;
-    if (isYear) continue;
-    if (val >= 1000) return val;
-  }
-  return null;
+  const chatId =
+    messageObj?.chat?.id ??
+    senderObj?.id ??
+    data?.chat_id ??
+    data?.user_id ??
+    payload?.chat_id ??
+    payload?.user_id ??
+    "";
+
+  const messageId =
+    messageObj?.message_id ??
+    messageObj?.id ??
+    data?.message_id ??
+    data?.id ??
+    payload?.message_id ??
+    payload?.event_id ??
+    "";
+
+  const attachments = Array.isArray(messageObj?.attachments)
+    ? messageObj.attachments
+    : Array.isArray(data?.attachments)
+      ? data.attachments
+      : [];
+
+  const msgType = String(
+    messageObj?.msg_type || data?.msg_type || payload?.event_name || "text"
+  ).toLowerCase();
+
+  const hasMedia =
+    attachments.length > 0 || /photo|image|sticker|file|media|audio|video/.test(msgType);
+
+  return {
+    text: String(text || "").trim(),
+    chatId: String(chatId || "").trim(),
+    messageId: String(messageId || "").trim(),
+    msgType,
+    hasMedia,
+  };
 }
 
-function detectIntent(text, hasMedia, history) {
-  if (hasMedia && !text) return "MEDIA_RECEIPT";
-  const t = String(text || "").toLowerCase();
-
-  if (/vpoint|điểm vin|tỷ giá|bảng giá|thu mua|vinclub|giá/.test(t)) return "VPOINT_PRICE";
-  if (/điểm|vpoint/.test(t) && extractVPointAmount(t) !== null) return "VPOINT_PRICE";
-  if (/vinschool|học phí|đóng học|biên lai/.test(t)) return "VINSCHOOL";
-  if (/vinfast|voucher xe|mua xe|vf\s*\d/.test(t)) return "VINFAST";
-  if (/vinmec|gói khám|khám bệnh|thẻ sức khỏe/.test(t)) return "VINMEC";
-  if (/uy tín|an toàn|cách giao dịch|quy trình|chuyển khoản/.test(t)) return "TRUST_PROCESS";
-  if (/chốt|bán|mua|cần gấp|0\d{8,10}/.test(t)) return "LEAD";
-
-  const lastRow = history?.[history.length - 1];
-  const lastWasAskVPoint =
-    (lastRow?.intent === "VPOINT_PRICE" || lastRow?.intent === "FOLLOWUP_1") &&
-    /bao nhiêu vpoint|bao nhiêu điểm|vinclub/i.test(lastRow?.reply_text || "");
-
-  if (lastWasAskVPoint && extractVPointAmount(t) !== null) {
-    return "VPOINT_PRICE";
-  }
-
-  return "GENERAL";
-}
-
-function buildDeterministicVPointReply(text, history) {
+async function buildPriceReply(text, history, isFirstMessage) {
   const amount = extractVPointAmount(text);
   const previousQuote = findPreviousPriceQuote(history);
-  const isFirstMessage = !Array.isArray(history) || history.length === 0;
 
   if (!amount) {
-    const ask =
-      "Anh/chị đang có bao nhiêu VPoint ạ? Anh/chị chụp giúp em ảnh màn hình VinClub để đối chiếu nhé.";
+    const ask = "Dạ anh/chị đang có khoảng bao nhiêu VPoint ạ?";
     return isFirstMessage ? `${GREETING}\n\n${ask}` : ask;
   }
 
   if (amount > 100000) {
-    return `Dạ với số lượng ${amount.toLocaleString(
+    return `Dạ với ${amount.toLocaleString(
       "vi-VN"
-    )} VPoint (trên 100k), để em kiểm tra lại rồi em báo ngay cho anh/chị ạ.`;
+    )} VPoint (trên 100k), để em kiểm tra lại rồi báo anh/chị ngay ạ.`;
   }
 
   const rateLabel = amount >= 10000 ? "92%" : "90%";
-  const currentQuoteLine = `Với ${amount.toLocaleString(
-    "vi-VN"
-  )} VPoint, mức giá hiện tại là ${rateLabel} ạ.`;
+  const quoteLine = `Với ${amount.toLocaleString("vi-VN")} VPoint, mức giá hiện tại là ${rateLabel} ạ.`;
+  const tail = "Nếu anh/chị muốn bán thì cho em biết nhé ạ.";
+  const base = previousQuote ? `Dạ giá vẫn chưa thay đổi gì ạ. ${quoteLine}` : quoteLine;
+  const deterministic = `${base} ${tail}`;
 
-  if (previousQuote) {
-    const compactOld = previousQuote.replace(/\s+/g, " ").trim().slice(0, 220);
-    return (
-      `Dạ giá vẫn chưa thay đổi gì ạ. Báo giá cũ của anh/chị trước đó: "${compactOld}".\n` +
-      `${currentQuoteLine} Anh/chị gửi thêm ảnh VinClub (nếu có) để em chốt giao dịch nhé.`
-    );
-  }
-
-  return `${currentQuoteLine} Anh/chị chụp giúp em ảnh VinClub để xác nhận thêm nhé.`;
-}
-
-// Kiểm tra câu Gemini giữ đúng tỷ lệ và số lượng, không có số lạ.
-function isPriceReplyConsistent(geminiText, amount, rateLabel) {
-  if (!geminiText || !amount) return false;
-  if (!geminiText.includes(rateLabel)) return false;
-  const numbers = (geminiText.match(/\d[\d.,]*/g) || []).map((n) =>
-    n.replace(/[.,]/g, "")
-  );
-  return numbers.includes(String(amount));
-}
-
-async function callGemini(promptText) {
-  const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
-  if (!apiKey) throw new Error("Missing GEMINI_API_KEY");
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    GEMINI_MODEL
-  )}:generateContent`;
-
-  const response = await fetchWithTimeout(
-    url,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
-      },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: promptText }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
-      }),
-    },
-    TIMEOUT.gemini
-  );
-
-  const rawText = await response.text();
-  if (!response.ok) {
-    console.error("[Gemini] HTTP error:", response.status, rawText.slice(0, 400));
-    throw new Error(`Gemini HTTP ${response.status}`);
-  }
-
-  let data = null;
   try {
-    data = JSON.parse(rawText);
+    const prompt =
+      `Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau. ` +
+      `${PRONOUN_RULE} Giữ nguyên số lượng và phần trăm, không thêm số nào khác, không ép khách bán.\n` +
+      `${deterministic}\n` +
+      `Tin khách: "${text}"`;
+    const out = await callGemini(prompt);
+    return out && isPriceReplyConsistent(out, amount, rateLabel) ? out : deterministic;
   } catch {
-    data = null;
+    return deterministic;
   }
+}
 
-  const candidate = data?.candidates?.[0];
-  if (candidate?.finishReason && candidate.finishReason !== "STOP") {
-    console.warn("[Gemini] finishReason:", candidate.finishReason);
-    return "";
-  }
-
+function buildBuyAnswer(purposeLine) {
   return (
-    candidate?.content?.parts
-      ?.map((p) => p?.text || "")
-      .join("")
-      .trim() || ""
+    `${purposeLine} Hiện giá mua VPoint thường là 97%, có thể thay đổi tùy thời điểm ạ. ` +
+    `Nếu anh/chị cần thông tin chi tiết giá theo số lượng thì liên hệ trực tiếp anh Hải ` +
+    `số ${ADMIN_SUPPORT_PHONE} luôn nhé ạ.`
   );
+}
+
+async function buildGeneralReply(text, history, isFirstMessage, intent) {
+  const recent = history
+    .slice(-4)
+    .map((r) => `Khách: ${r.user_text || ""}\nTrợ lý: ${r.reply_text || ""}`)
+    .join("\n");
+
+  const prompt = [
+    "Bạn là trợ lý Zalo của A Hải, hỗ trợ khách về VPoint.",
+    "Khách có thể viết sai chính tả hoặc không dấu, hãy hiểu đúng ý.",
+    "Nói chuyện tự nhiên, thân thiện, ngắn gọn như người thật.",
+    "Không ép khách bán điểm, không hỏi dồn dập (tối đa một câu hỏi).",
+    "Không tự đưa số điện thoại hay số tài khoản.",
+    PRONOUN_RULE,
+    `Ngữ cảnh chủ đề: ${intent} (không nhắc lại nhãn này trong câu trả lời).`,
+    isFirstMessage ? `Đây là tin đầu tiên, mở đầu bằng đúng câu: "${GREETING}"` : "",
+    recent ? `Ngữ cảnh gần đây:\n${recent}` : "",
+    `Tin khách: "${text}"`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  try {
+    return (await callGemini(prompt)) || FALLBACK_GENERAL;
+  } catch {
+    return FALLBACK_GENERAL;
+  }
+}
+
+function buildBankForwardText(chatId, text) {
+  return [
+    "[Khách gửi thông tin thanh toán]",
+    `• Khách (chat_id): ${chatId}`,
+    "• Nội dung khách gửi:",
+    String(text || "").slice(0, 1000),
+    "",
+    "Anh Hải kiểm tra và tiến hành chuyển tiền cho khách.",
+  ].join("\n");
+}
+
+async function buildReply(intent, { text, history, isFirstMessage }) {
+  switch (intent) {
+    case "MEDIA_RECEIPT":
+      return "Dạ em đã nhận ảnh VinClub/tệp đính kèm. Anh/chị cho em biết số VPoint cụ thể để em báo giá nhé ạ.";
+
+    case "VPOINT_PRICE":
+      return buildPriceReply(text, history, isFirstMessage);
+
+    case "VPOINT_BUY_ASK": {
+      const ask = "Dạ anh/chị đang cần mua VPoint để làm gì ạ, mua xe hay đóng học ạ?";
+      return isFirstMessage ? `${GREETING}\n\n${ask}` : ask;
+    }
+
+    case "VPOINT_BUY_CAR":
+      return buildBuyAnswer("Em ghi nhận anh/chị cần VPoint để mua xe ạ.");
+
+    case "VPOINT_BUY_SCHOOL":
+      return buildBuyAnswer("Em ghi nhận anh/chị cần VPoint để đóng học ạ.");
+
+    case "VPOINT_TRANSFER":
+      return (
+        `Dạ, để chuyển điểm anh/chị vui lòng liên hệ số ${ADMIN_SUPPORT_PHONE} ` +
+        `(số Anh Hải hỗ trợ giao dịch) để được hỗ trợ trực tiếp ạ.`
+      );
+
+    case "VPOINT_SELL_PAYMENT":
+      return (
+        "Dạ vâng ạ. Anh/chị gửi giúp em số điện thoại và số tài khoản ngân hàng " +
+        "(kèm tên chủ tài khoản) để em chuyển cho A Hải xử lý thanh toán nhé ạ."
+      );
+
+    case "VPOINT_BANK_INFO":
+      return "Dạ em đã ghi nhận thông tin của anh/chị và chuyển cho A Hải ạ. A Hải sẽ liên hệ anh/chị để hoàn tất sớm nhất nhé.";
+
+    default:
+      return buildGeneralReply(text, history, isFirstMessage, intent);
+  }
 }
 
 async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
@@ -274,62 +562,22 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
   if (isDuplicate) return { duplicate: true };
 
   const isFirstMessage = history.length === 0;
-  const intent = detectIntent(text, hasMedia, history);
-  let replyText = "";
 
-  if (intent === "MEDIA_RECEIPT") {
-    replyText =
-      "Dạ em đã nhận ảnh VinClub/tệp đính kèm. Anh/chị nhắn giúp em số lượng VPoint cụ thể để em báo giá chuẩn ngay nhé!";
-  } else if (intent === "VPOINT_PRICE") {
-    const amount = extractVPointAmount(text);
-    const deterministicReply = buildDeterministicVPointReply(text, history);
-
-    if (!amount || amount > 100000) {
-      replyText = deterministicReply;
-    } else {
-      const rateLabel = amount >= 10000 ? "92%" : "90%";
-      try {
-        const prompt =
-          `Bạn là trợ lý Zalo của A Hải. Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau. ` +
-          `${PRONOUN_RULE} KHÔNG liệt kê bảng giá tổng. ` +
-          `Bắt buộc giữ nguyên số lượng và phần trăm, không thêm số nào khác:\n` +
-          `${deterministicReply}\n` +
-          `Tin nhắn khách: "${text}"`;
-        const geminiText = await callGemini(prompt);
-        replyText =
-          geminiText && isPriceReplyConsistent(geminiText, amount, rateLabel)
-            ? geminiText
-            : deterministicReply;
-      } catch {
-        replyText = deterministicReply;
-      }
-    }
-  } else {
-    const recentContext = history
-      .slice(-3)
-      .map((r) => `Khách: ${r.user_text || ""}\nTrợ lý: ${r.reply_text || ""}`)
-      .join("\n");
-
-    try {
-      const prompt =
-        `Bạn là trợ lý VPoint của A Hải. Trả lời ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt. ` +
-        `${PRONOUN_RULE} ` +
-        (isFirstMessage
-          ? `Đây là tin nhắn đầu tiên, hãy mở đầu bằng đúng câu: "${GREETING}"\n`
-          : "") +
-        (recentContext ? `Ngữ cảnh gần đây:\n${recentContext}\n` : "") +
-        `Tin nhắn hiện tại của khách: "${text}"`;
-      replyText =
-        (await callGemini(prompt)) ||
-        "Dạ em đã nhận tin nhắn, A Hải sẽ phản hồi anh/chị ngay nhé.";
-    } catch {
-      replyText =
-        "Dạ em đã nhận tin nhắn, hệ thống đang tạm gián đoạn nên A Hải sẽ phản hồi anh/chị ngay.";
-    }
+  let intent = detectIntentByRules(text, hasMedia, history);
+  if (!intent) {
+    const label = text ? await classifyWithAI(text, history) : "OTHER";
+    intent = AI_LABEL_TO_INTENT[label] || "GENERAL";
   }
 
-  replyText = enforcePronouns(replyText);
+  const replyText = enforcePronouns(
+    await buildReply(intent, { text, history, isFirstMessage })
+  );
   const sent = await sendZaloMessage(chatId, replyText);
+
+  // Khách vừa gửi thông tin thanh toán: chuyển nguyên văn cho admin.
+  if (intent === "VPOINT_BANK_INFO") {
+    await forwardToAdmin(buildBankForwardText(chatId, text));
+  }
 
   await ensureConversation(chatId);
   await logAndNotify({
