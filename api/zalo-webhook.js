@@ -1349,9 +1349,176 @@ async function polishReplyWithGemini(draftReply, { text, history, state, intent,
   }
 }
 
+
+// ---------- Đọc ảnh (Gemini Vision) & trích SĐT từ danh thiếp Zalo ----------
+
+function normalizePhoneCandidate(raw) {
+  let d = String(raw || "").replace(/\D/g, "");
+  if (d.startsWith("84") && d.length === 11) d = "0" + d.slice(2);
+  if (/^[35789]\d{8}$/.test(d)) d = "0" + d;
+  return isValidPhone(d) ? d : null;
+}
+
+function findContactPhoneInPayload(payload) {
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+  const msg = data?.message || payload?.message || {};
+  const attachments = Array.isArray(msg?.attachments)
+    ? msg.attachments
+    : Array.isArray(data?.attachments)
+      ? data.attachments
+      : [];
+
+  const buckets = [msg?.contact, data?.contact, payload?.contact, ...attachments];
+  for (const item of buckets) {
+    if (!item || typeof item !== "object") continue;
+    const direct =
+      item?.phone ??
+      item?.phone_number ??
+      item?.mobile ??
+      item?.tel ??
+      item?.payload?.phone ??
+      item?.payload?.phone_number ??
+      item?.payload?.mobile ??
+      item?.payload?.number;
+    if (direct) {
+      const p = normalizePhoneCandidate(direct);
+      if (p) return p;
+    }
+    const rawStr = [
+      item?.text,
+      item?.description,
+      item?.payload?.description,
+      item?.payload?.title,
+      item?.payload?.name,
+      item?.payload?.vcard,
+      item?.vcard,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    if (rawStr) {
+      for (const m of rawStr.matchAll(/(?:\+?84|0)?[35789](?:[\s.\-]?\d){8}(?!\d)/g)) {
+        const p = normalizePhoneCandidate(m[0]);
+        if (p) return p;
+      }
+    }
+  }
+  return null;
+}
+
+function findImageUrlInPayload(payload) {
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+  const msg = data?.message || payload?.message || {};
+  const attachments = Array.isArray(msg?.attachments)
+    ? msg.attachments
+    : Array.isArray(data?.attachments)
+      ? data.attachments
+      : [];
+
+  const direct =
+    msg?.photo_url ||
+    msg?.image_url ||
+    msg?.photo ||
+    msg?.image ||
+    data?.photo_url ||
+    data?.image_url;
+  if (typeof direct === "string" && /^https?:\/\//i.test(direct)) return direct;
+
+  for (const att of attachments) {
+    const u = att?.payload?.url || att?.payload?.thumbnail || att?.url || att?.photo_url;
+    if (typeof u === "string" && /^https?:\/\//i.test(u)) return u;
+  }
+  return null;
+}
+
+async function extractInfoFromImage(imageUrl) {
+  if (!imageUrl) return null;
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
+  if (!apiKey) return null;
+
+  try {
+    const imgRes = await fetchWithTimeout(imageUrl, {}, 5000);
+    if (!imgRes.ok) {
+      console.warn("[Vision] Download image failed:", imgRes.status);
+      return null;
+    }
+    const mimeType = (imgRes.headers.get("content-type") || "image/jpeg").split(";")[0].trim();
+    if (!mimeType.startsWith("image/")) return null;
+    const ab = await imgRes.arrayBuffer();
+    if (ab.byteLength > 4 * 1024 * 1024) {
+      console.warn("[Vision] Image too large:", ab.byteLength);
+      return null;
+    }
+    const base64 = Buffer.from(ab).toString("base64");
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      GEMINI_MODEL
+    )}:generateContent`;
+
+    const prompt =
+      'Hãy đọc ảnh khách gửi qua Zalo trong dịch vụ mua bán VPoint (VinClub). ' +
+      'Trả về DUY NHẤT một JSON hợp lệ (không markdown, không giải thích): ' +
+      '{"type":"VPOINT_BALANCE|BANK_INFO|CONTACT_CARD|TRANSFER_RECEIPT|OTHER",' +
+      '"vpoint_amount":null,"phone":null,"bank_name":null,"account_number":null,"summary":""}. ' +
+      'Ghi chú: vpoint_amount là số nguyên nếu thấy số dư/số điểm VPoint; phone chuẩn hóa dạng 0xxxxxxxxx nếu thấy SĐT/danh thiếp.';
+
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({
+          contents: [
+            {
+              role: "user",
+              parts: [
+                { text: prompt },
+                { inline_data: { mime_type: mimeType, data: base64 } },
+              ],
+            },
+          ],
+          generationConfig: { temperature: 0, maxOutputTokens: 250 },
+        }),
+      },
+      7000
+    );
+
+    if (!res.ok) {
+      console.warn("[Vision] Gemini HTTP:", res.status);
+      return null;
+    }
+    const data = await res.json();
+    const raw =
+      data?.candidates?.[0]?.content?.parts
+        ?.map((p) => p?.text || "")
+        .join("")
+        .trim() || "";
+    const jsonMatch = raw.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return null;
+    const parsed = JSON.parse(jsonMatch[0]);
+    const parts = [];
+    if (parsed.phone) {
+      const p = normalizePhoneCandidate(parsed.phone);
+      if (p) parts.push(p);
+    }
+    if (parsed.bank_name) parts.push(String(parsed.bank_name));
+    if (parsed.account_number) parts.push(String(parsed.account_number));
+    if (parsed.vpoint_amount && Number(parsed.vpoint_amount) > 0) {
+      parts.push(`${Number(parsed.vpoint_amount)} vpoint`);
+    }
+    return {
+      syntheticText: parts.join(" ").trim(),
+      summary: String(parsed.summary || "").trim(),
+      type: String(parsed.type || "OTHER"),
+    };
+  } catch (e) {
+    console.warn("[Vision] failed:", e?.message || e);
+    return null;
+  }
+}
+
 // ---------- Xử lý tin ----------
 
-async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
+async function handleMessage({ text, chatId, messageId, msgType, hasMedia, contactPhone, imageUrl }) {
   const [isDuplicate, history, st0] = await Promise.all([
     isDuplicateMessage(messageId),
     fetchRecentChatHistory(chatId, 10),
@@ -1374,12 +1541,31 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
     return { intent: "ADMIN_HANDLING", sent: false };
   }
 
-  const isFirst = !st0.exists && history.length === 0;
-  const r = await decide(st0, text, hasMedia, history);
+  let effectiveText = text || "";
+  if (contactPhone && !effectiveText.includes(contactPhone)) {
+    effectiveText = effectiveText ? `${effectiveText} ${contactPhone}` : contactPhone;
+  }
 
-  const draftReply = await buildReply(r, { text, history, isFirst });
+  let visionNote = "";
+  if (hasMedia && imageUrl && (!effectiveText || !extractContact(effectiveText).any)) {
+    const info = await extractInfoFromImage(imageUrl);
+    if (info) {
+      if (info.syntheticText) {
+        effectiveText = effectiveText ? `${effectiveText} ${info.syntheticText}` : info.syntheticText;
+      }
+      if (info.summary) visionNote = `[Ảnh khách gửi - ${info.type}]: ${info.summary}`;
+    }
+  }
+
+  const isFirst = !st0.exists && history.length === 0;
+  const r = await decide(st0, effectiveText, hasMedia, history);
+  if (visionNote && r.forward.length === 0) {
+    r.forward.push(`${visionNote}\n• Khách (chat_id): ${chatId}`);
+  }
+
+  const draftReply = await buildReply(r, { text: effectiveText, history, isFirst });
   const naturalReply = await polishReplyWithGemini(draftReply, {
-    text,
+    text: effectiveText,
     history,
     state: r.next,
     intent: r.intent,
@@ -1447,8 +1633,8 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, ignored: true, reason: "admin" });
   }
 
-  if (!parsed.text && !parsed.hasMedia) {
-    console.log("[Webhook] Ignored payload without text/media");
+  if (!parsed.text && !parsed.hasMedia && !parsed.contactPhone) {
+    console.log("[Webhook] Ignored payload without text/media/contact");
     return res.status(200).json({ ok: true, ignored: true });
   }
 
@@ -1493,6 +1679,12 @@ function extractZaloMessage(payload) {
 
   const msgType = String(messageObj?.msg_type || data?.msg_type || payload?.event_name || "text").toLowerCase();
   const hasMedia = attachments.length > 0 || /photo|image|sticker|file|media|audio|video/.test(msgType);
+  const contactPhone = findContactPhoneInPayload(payload);
+  const imageUrl = findImageUrlInPayload(payload);
+
+  if (!text && (hasMedia || /contact/.test(msgType))) {
+    console.log("[Webhook] non-text payload sample:", JSON.stringify(payload).slice(0, 600));
+  }
 
   return {
     text: String(text || "").trim(),
@@ -1500,5 +1692,7 @@ function extractZaloMessage(payload) {
     messageId: String(messageId || "").trim(),
     msgType,
     hasMedia,
+    contactPhone,
+    imageUrl,
   };
 }
