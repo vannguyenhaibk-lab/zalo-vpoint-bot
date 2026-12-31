@@ -1,6 +1,16 @@
 // api/zalo-webhook.js
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
 const DEFAULT_ZALO_API_BASE = "https://bot-api.zaloplatforms.com";
+const FOLLOWUP_DELAY_MS = 30 * 60 * 1000;
+const FOLLOWUP_30D_MS = 30 * 24 * 60 * 60 * 1000;
+const MONTHLY_REMINDER_TEXT = "Em vẫn thu vpoint nhé. Có vpoint báo em";
+
+const TIMEOUT = {
+  supabase: 4000,
+  gemini: 6000,
+  zalo: 6000,
+  followupQuery: 6000,
+};
 
 function getHeader(req, name) {
   const target = name.toLowerCase();
@@ -31,6 +41,16 @@ function getSupabaseConfig() {
     ""
   ).trim();
   return { url, key };
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function extractZaloMessage(payload) {
@@ -92,16 +112,12 @@ async function isDuplicateMessage(messageId) {
   if (!url || !key) return false;
 
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${url}/rest/v1/zalo_messages?message_id=eq.${encodeURIComponent(
         messageId
       )}&select=id&limit=1`,
-      {
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-        },
-      }
+      { headers: { apikey: key, Authorization: `Bearer ${key}` } },
+      TIMEOUT.supabase
     );
     if (!res.ok) return false;
     const rows = await res.json();
@@ -111,22 +127,18 @@ async function isDuplicateMessage(messageId) {
   }
 }
 
-async function fetchRecentChatHistory(chatId, limit = 6) {
+async function fetchRecentChatHistory(chatId, limit = 10) {
   if (!chatId) return [];
   const { url, key } = getSupabaseConfig();
   if (!url || !key) return [];
 
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${url}/rest/v1/zalo_messages?chat_id=eq.${encodeURIComponent(
         chatId
       )}&select=intent,user_text,reply_text,created_at&order=created_at.desc&limit=${limit}`,
-      {
-        headers: {
-          apikey: key,
-          Authorization: `Bearer ${key}`,
-        },
-      }
+      { headers: { apikey: key, Authorization: `Bearer ${key}` } },
+      TIMEOUT.supabase
     );
     if (!res.ok) return [];
     const rows = await res.json();
@@ -136,21 +148,61 @@ async function fetchRecentChatHistory(chatId, limit = 6) {
   }
 }
 
-// Tìm báo giá VPoint gần nhất do bot gửi trước đó (dựa vào intent và có ký hiệu %).
+async function fetchBangGiaRows() {
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return [];
+
+  try {
+    const res = await fetchWithTimeout(
+      `${url}/rest/v1/bang_gia?select=*`,
+      { headers: { apikey: key, Authorization: `Bearer ${key}` } },
+      TIMEOUT.supabase
+    );
+    if (!res.ok) {
+      console.error("[Supabase] bang_gia HTTP:", res.status);
+      return [];
+    }
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows : [];
+  } catch (e) {
+    console.error("[Supabase] bang_gia fetch failed:", e?.message || e);
+    return [];
+  }
+}
+
+function formatBangGiaRows(rows) {
+  return rows
+    .map(
+      (r) =>
+        `- ${r.hang_muc || r.ten || r.loai || "VPoint"}: ${
+          r.chi_tiet ?? r.gia ?? r.don_gia ?? ""
+        }`
+    )
+    .join("\n");
+}
+
 function findPreviousPriceQuote(history) {
   if (!Array.isArray(history) || history.length === 0) return null;
   for (let i = history.length - 1; i >= 0; i--) {
     const row = history[i];
-    if (row?.intent === "VPOINT_PRICE" && row?.reply_text && /%/.test(row.reply_text)) {
+    if (
+      row?.intent === "VPOINT_PRICE" &&
+      row?.reply_text &&
+      /90%|92%|93%|kiểm tra lại/i.test(row.reply_text)
+    ) {
       return row.reply_text;
     }
   }
   return null;
 }
 
-// Tách số lượng VPoint từ tin nhắn. Heuristic: bỏ qua năm (1900-2100) và số quá dài.
+// Tách số lượng VPoint. Hỗ trợ: "10k", "1.5k", "10,000", "10.000", "10000".
+// Bỏ qua năm (1900-2100).
 function extractVPointAmount(text) {
-  const t = String(text || "").toLowerCase().replace(/,/g, ".");
+  let t = String(text || "").toLowerCase();
+
+  t = t.replace(/(\d)[.,](?=\d{3}\b)/g, "$1"); // "10,000" / "10.000" -> "10000"
+  t = t.replace(/,/g, ".");                    // "1,5k" -> "1.5k"
 
   const kMatch = t.match(/(\d+(?:\.\d+)?)\s*(k|nghìn|ngàn)\b/);
   if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
@@ -178,8 +230,8 @@ function detectIntent(text, hasMedia, history) {
 
   const lastRow = history?.[history.length - 1];
   const lastWasAskVPoint =
-    lastRow?.intent === "VPOINT_PRICE" &&
-    /bao nhiêu vpoint|vinclub/i.test(lastRow?.reply_text || "");
+    (lastRow?.intent === "VPOINT_PRICE" || lastRow?.intent === "FOLLOWUP_1") &&
+    /bao nhiêu vpoint|bao nhiêu điểm|vinclub/i.test(lastRow?.reply_text || "");
 
   if (lastWasAskVPoint && extractVPointAmount(t) !== null) {
     return "VPOINT_PRICE";
@@ -188,54 +240,38 @@ function detectIntent(text, hasMedia, history) {
   return "GENERAL";
 }
 
-async function fetchBangGiaFallback() {
-  const { url, key } = getSupabaseConfig();
-  if (!url || !key) return "";
-
-  try {
-    const res = await fetch(`${url}/rest/v1/bang_gia?select=*`, {
-      headers: {
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-      },
-    });
-    if (!res.ok) {
-      console.error("[Supabase] bang_gia HTTP:", res.status);
-      return "";
-    }
-    const rows = await res.json();
-    if (!Array.isArray(rows) || rows.length === 0) return "";
-    return rows
-      .map(
-        (r) =>
-          `- ${r.hang_muc || r.ten || r.loai || "VPoint"}: ${
-            r.chi_tiet ?? r.gia ?? r.don_gia ?? ""
-          }`
-      )
-      .join("\n");
-  } catch (e) {
-    console.error("[Supabase] bang_gia fetch failed:", e?.message || e);
-    return "";
+function buildFullPriceTableMessage(bangGiaRows) {
+  if (bangGiaRows.length > 0) {
+    return "Bảng giá hiện tại như sau:\n" + formatBangGiaRows(bangGiaRows);
   }
+  // Dự phòng khi bảng bang_gia trống hoặc lỗi.
+  return [
+    "Bảng giá hiện tại như sau:",
+    "- VPoint >= 10k: 92%",
+    "- VPoint < 10k: 90%",
+    "- Voucher VinFast: Hỗ trợ theo từng đợt phát hành.",
+    "- Voucher Vinmec: Hỗ trợ theo điều kiện thực tế.",
+    "- Đóng học Vinschool: Hỗ trợ toàn quốc (cần mã học sinh và kỳ đóng).",
+  ].join("\n");
 }
 
-function buildDeterministicVPointReply(text, history, bangGiaDb) {
+function buildDeterministicVPointReply(text, history) {
   const amount = extractVPointAmount(text);
   const previousQuote = findPreviousPriceQuote(history);
+  const isFirstMessage = !Array.isArray(history) || history.length === 0;
+  const greeting = isFirstMessage ? "Dạ, chào bác!\n\n" : "";
 
   if (!amount) {
     return (
-      "Dạ bạn đang có bao nhiêu VPoint ạ? Nếu được bạn chụp giúp mình ảnh màn hình VinClub để dễ đối chiếu nhé." +
-      (bangGiaDb
-        ? `\nBảng giá tham khảo hiện tại:\n${bangGiaDb}`
-        : "\n(Từ 10k trở lên giá 92%, dưới 10k giá 90%.)")
+      greeting +
+      "Bác đang có bao nhiêu VPoint ạ? Bác chụp giúp mình ảnh màn hình VinClub để dễ đối chiếu nhé."
     );
   }
 
   if (amount > 100000) {
     return `Dạ với số lượng ${amount.toLocaleString(
       "vi-VN"
-    )} VPoint (trên 100k), để em kiểm tra lại rồi em báo ngay cho anh/chị ạ.`;
+    )} VPoint (trên 100k), để em kiểm tra lại rồi em báo ngay cho bác ạ.`;
   }
 
   const rateLabel = amount >= 10000 ? "92%" : "90%";
@@ -246,20 +282,22 @@ function buildDeterministicVPointReply(text, history, bangGiaDb) {
   if (previousQuote) {
     const compactOld = previousQuote.replace(/\s+/g, " ").trim().slice(0, 220);
     return (
-      `Dạ giá vẫn chưa thay đổi gì ạ. Báo giá cũ của anh/chị trước đó: "${compactOld}".\n` +
-      `${currentQuoteLine} Anh/chị gửi thêm ảnh VinClub (nếu có) để chốt giao dịch nhé.`
+      `Dạ giá vẫn chưa thay đổi gì ạ. Báo giá cũ của bác trước đó: "${compactOld}".\n` +
+      `${currentQuoteLine} Bác gửi thêm ảnh VinClub (nếu có) để chốt giao dịch nhé.`
     );
   }
 
-  return `${currentQuoteLine} Anh/chị chụp giúp mình ảnh VinClub để xác nhận thêm nhé.`;
+  return greeting + `${currentQuoteLine} Bác chụp giúp mình ảnh VinClub để xác nhận thêm nhé.`;
 }
 
-// Kiểm tra câu Gemini viết lại có giữ đúng số lượng và phần trăm không.
+// Kiểm tra câu Gemini viết lại có đúng tỷ lệ và số lượng, không có số lạ.
 function isPriceReplyConsistent(geminiText, amount, rateLabel) {
   if (!geminiText || !amount) return false;
   if (!geminiText.includes(rateLabel)) return false;
-  const digitsOnly = geminiText.replace(/\D/g, "");
-  return digitsOnly.includes(String(amount));
+  const numbers = (geminiText.match(/\d[\d.,]*/g) || []).map((n) =>
+    n.replace(/[.,]/g, "")
+  );
+  return numbers.includes(String(amount));
 }
 
 async function callGemini(promptText) {
@@ -272,17 +310,21 @@ async function callGemini(promptText) {
     GEMINI_MODEL
   )}:generateContent`;
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
+  const response = await fetchWithTimeout(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: promptText }] }],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
+      }),
     },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: promptText }] }],
-      generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
-    }),
-  });
+    TIMEOUT.gemini
+  );
 
   const rawText = await response.text();
   if (!response.ok) {
@@ -298,7 +340,6 @@ async function callGemini(promptText) {
   }
 
   const candidate = data?.candidates?.[0];
-  // Bỏ qua câu bị cắt (ví dụ MAX_TOKENS) để không gửi nội dung dang dở.
   if (candidate?.finishReason && candidate.finishReason !== "STOP") {
     console.warn("[Gemini] finishReason:", candidate.finishReason);
     return "";
@@ -330,11 +371,15 @@ async function sendZaloMessage(chatId, text) {
   const url = `${apiBase}/bot${encodeURIComponent(botToken)}/sendMessage`;
 
   try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text }),
-    });
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, text }),
+      },
+      TIMEOUT.zalo
+    );
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => "");
@@ -357,16 +402,20 @@ async function saveMessageLog(record) {
   if (!url || !key) return;
 
   try {
-    const res = await fetch(`${url}/rest/v1/zalo_messages`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: key,
-        Authorization: `Bearer ${key}`,
-        Prefer: "return=minimal",
+    const res = await fetchWithTimeout(
+      `${url}/rest/v1/zalo_messages`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+          Prefer: "return=minimal",
+        },
+        body: JSON.stringify(record),
       },
-      body: JSON.stringify(record),
-    });
+      TIMEOUT.supabase
+    );
     if (!res.ok) {
       const err = await res.text().catch(() => "");
       console.error("[Supabase] saveMessageLog HTTP:", res.status, err.slice(0, 300));
@@ -376,8 +425,146 @@ async function saveMessageLog(record) {
   }
 }
 
+// Cron phải có CRON_SECRET. Thiếu secret thì từ chối, không mở cho mọi người.
+function isAuthorizedCron(req) {
+  const cronSecret = (process.env.CRON_SECRET || "").trim();
+  if (!cronSecret) return false;
+
+  const authHeader = getHeader(req, "authorization").trim();
+  const customHeader = getHeader(req, "x-cron-secret").trim();
+  return authHeader === `Bearer ${cronSecret}` || customHeader === cronSecret;
+}
+
+async function processFollowups() {
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) {
+    return { ok: false, error: "Missing Supabase config" };
+  }
+
+  const sinceIso = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
+  const res = await fetchWithTimeout(
+    `${url}/rest/v1/zalo_messages?created_at=gte.${encodeURIComponent(
+      sinceIso
+    )}&select=chat_id,intent,user_text,reply_text,created_at&order=created_at.desc&limit=1000`,
+    { headers: { apikey: key, Authorization: `Bearer ${key}` } },
+    TIMEOUT.followupQuery
+  );
+
+  if (!res.ok) {
+    return { ok: false, error: `Supabase HTTP ${res.status}` };
+  }
+
+  const rows = await res.json();
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { ok: true, checked: 0, sent: 0, sent30m: 0, sent30d: 0 };
+  }
+
+  const byChat = new Map();
+  for (const row of rows) {
+    if (!row?.chat_id) continue;
+    if (!byChat.has(row.chat_id)) byChat.set(row.chat_id, []);
+    byChat.get(row.chat_id).push(row);
+  }
+
+  const now = Date.now();
+  let sent30m = 0;
+  let sent30d = 0;
+  let bangGiaRows = null; // chỉ tải một lần cho cả đợt
+
+  for (const [chatId, chatRows] of byChat.entries()) {
+    // chatRows đang ở thứ tự mới -> cũ, nên ordered là cũ -> mới.
+    const ordered = chatRows.slice().reverse();
+    const last = ordered[ordered.length - 1];
+    if (!last?.created_at) continue;
+
+    const lastTime = new Date(last.created_at).getTime();
+    if (Number.isNaN(lastTime)) continue;
+    const elapsed = now - lastTime;
+
+    // Đã gửi nhắc 30 ngày trong chu kỳ hiện tại chưa (chu kỳ kết thúc khi khách nhắn lại).
+    const hasSent30dInCurrentCycle = (() => {
+      for (let i = ordered.length - 1; i >= 0; i--) {
+        const r = ordered[i];
+        if (r.intent === "FOLLOWUP_30D") return true;
+        if (r.user_text && !String(r.user_text).startsWith("[AUTO_FOLLOWUP_")) {
+          return false;
+        }
+      }
+      return false;
+    })();
+
+    if (elapsed >= FOLLOWUP_30D_MS && !hasSent30dInCurrentCycle) {
+      const sent = await sendZaloMessage(chatId, MONTHLY_REMINDER_TEXT);
+      await saveMessageLog({
+        message_id: `followup30d_${chatId}_${Math.floor(now / 86400000)}`,
+        chat_id: chatId,
+        intent: "FOLLOWUP_30D",
+        msg_type: "system_followup",
+        user_text: "[AUTO_FOLLOWUP_30D]",
+        reply_text: MONTHLY_REMINDER_TEXT,
+        sent,
+      });
+      if (sent) sent30d++;
+      continue;
+    }
+
+    if (last.intent === "FOLLOWUP_2" || last.intent === "FOLLOWUP_30D") continue;
+    if (elapsed < FOLLOWUP_DELAY_MS) continue;
+
+    const lastReply = String(last.reply_text || "");
+    const askedVPoint =
+      last.intent === "VPOINT_PRICE" &&
+      /bao nhiêu vpoint|vinclub/i.test(lastReply) &&
+      !/(90%|92%|trên 100k)/i.test(lastReply);
+
+    if (askedVPoint) {
+      const replyText = "Thế nay bác có bao nhiêu điểm ạ?";
+      const sent = await sendZaloMessage(chatId, replyText);
+      await saveMessageLog({
+        message_id: `followup1_${chatId}_${Math.floor(now / 60000)}`,
+        chat_id: chatId,
+        intent: "FOLLOWUP_1",
+        msg_type: "system_followup",
+        user_text: "[AUTO_FOLLOWUP_1]",
+        reply_text: replyText,
+        sent,
+      });
+      if (sent) sent30m++;
+      continue;
+    }
+
+    if (last.intent === "FOLLOWUP_1") {
+      if (bangGiaRows === null) bangGiaRows = await fetchBangGiaRows();
+      const replyText = buildFullPriceTableMessage(bangGiaRows);
+      const sent = await sendZaloMessage(chatId, replyText);
+      await saveMessageLog({
+        message_id: `followup2_${chatId}_${Math.floor(now / 60000)}`,
+        chat_id: chatId,
+        intent: "FOLLOWUP_2",
+        msg_type: "system_followup",
+        user_text: "[AUTO_FOLLOWUP_2]",
+        reply_text: replyText,
+        sent,
+      });
+      if (sent) sent30m++;
+    }
+  }
+
+  return { ok: true, checked: byChat.size, sent: sent30m + sent30d, sent30m, sent30d };
+}
+
 export default async function handler(req, res) {
   if (req.method === "GET") {
+    const reqUrl = new URL(req.url || "/", "http://localhost");
+    const action = req.query?.action || reqUrl.searchParams.get("action") || "";
+
+    if (action === "followups") {
+      if (!isAuthorizedCron(req)) {
+        return res.status(401).json({ ok: false, error: "Unauthorized cron" });
+      }
+      const result = await processFollowups();
+      return res.status(200).json(result);
+    }
     return res.status(200).json({ ok: true, service: "zalo-webhook" });
   }
 
@@ -386,13 +573,18 @@ export default async function handler(req, res) {
   }
 
   const expectedSecret = (process.env.ZALO_WEBHOOK_SECRET || "").trim();
+  if (!expectedSecret) {
+    console.error("[Webhook] ZALO_WEBHOOK_SECRET not configured");
+    return res.status(500).json({ ok: false, error: "Webhook secret not configured" });
+  }
+
   const receivedSecret = (
     getHeader(req, "x-bot-api-secret-token") ||
     getHeader(req, "x-zalo-webhook-secret") ||
     ""
   ).trim();
 
-  if (expectedSecret && receivedSecret !== expectedSecret) {
+  if (receivedSecret !== expectedSecret) {
     console.warn("[Webhook] Secret mismatch");
     return res.status(401).json({ ok: false, error: "Unauthorized" });
   }
@@ -410,10 +602,9 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  // Chạy song song kiểm tra trùng tin và lấy lịch sử để giảm độ trễ.
   const [isDuplicate, history] = await Promise.all([
     isDuplicateMessage(messageId),
-    fetchRecentChatHistory(chatId, 6),
+    fetchRecentChatHistory(chatId, 10),
   ]);
 
   if (isDuplicate) {
@@ -425,26 +616,30 @@ export default async function handler(req, res) {
 
   if (intent === "MEDIA_RECEIPT") {
     replyText =
-      "Mình đã nhận ảnh VinClub/tệp đính kèm. Bạn nhắn giúp mình số lượng VPoint cụ thể để mình báo giá chuẩn ngay nhé!";
+      "Dạ em đã nhận ảnh VinClub/tệp đính kèm. Bác nhắn giúp em số lượng VPoint cụ thể để em báo giá chuẩn ngay nhé!";
   } else if (intent === "VPOINT_PRICE") {
-    const bangGia = await fetchBangGiaFallback();
-    const deterministicReply = buildDeterministicVPointReply(text, history, bangGia);
     const amount = extractVPointAmount(text);
-    const rateLabel = amount && amount >= 10000 ? "92%" : "90%";
+    const deterministicReply = buildDeterministicVPointReply(text, history);
 
-    try {
-      const prompt =
-        `Bạn là trợ lý Zalo của Hải. Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau. ` +
-        `Bắt buộc giữ nguyên số lượng và phần trăm, không thêm số nào khác:\n` +
-        `${deterministicReply}\n` +
-        `Tin nhắn khách: "${text}"`;
-      const geminiText = await callGemini(prompt);
-
-      const useGemini =
-        !amount || amount > 100000 || isPriceReplyConsistent(geminiText, amount, rateLabel);
-      replyText = useGemini && geminiText ? geminiText : deterministicReply;
-    } catch {
+    if (!amount || amount > 100000) {
       replyText = deterministicReply;
+    } else {
+      const rateLabel = amount >= 10000 ? "92%" : "90%";
+      try {
+        const prompt =
+          `Bạn là trợ lý Zalo của Hải. Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau. ` +
+          `Luôn gọi khách hàng là "bác" hoặc "anh/chị", TUYỆT ĐỐI không gọi khách là "bạn". ` +
+          `KHÔNG liệt kê bảng giá tổng. Bắt buộc giữ nguyên số lượng và phần trăm, không thêm số nào khác:\n` +
+          `${deterministicReply}\n` +
+          `Tin nhắn khách: "${text}"`;
+        const geminiText = await callGemini(prompt);
+        replyText =
+          geminiText && isPriceReplyConsistent(geminiText, amount, rateLabel)
+            ? geminiText
+            : deterministicReply;
+      } catch {
+        replyText = deterministicReply;
+      }
     }
   } else {
     const recentContext = history
@@ -454,14 +649,15 @@ export default async function handler(req, res) {
 
     try {
       const prompt =
-        `Bạn là trợ lý VPoint của Hải. Trả lời ngắn gọn, tự nhiên bằng tiếng Việt.\n` +
+        `Bạn là trợ lý VPoint của Hải. Trả lời ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt. ` +
+        `Luôn gọi khách hàng là "bác" hoặc "anh/chị", TUYỆT ĐỐI không gọi khách là "bạn".\n` +
         (recentContext ? `Ngữ cảnh gần đây:\n${recentContext}\n` : "") +
         `Tin nhắn hiện tại của khách: "${text}"`;
       replyText =
-        (await callGemini(prompt)) || "Mình đã nhận tin nhắn, Hải sẽ phản hồi lại ngay nhé.";
+        (await callGemini(prompt)) || "Dạ em đã nhận tin nhắn, Hải sẽ phản hồi lại bác ngay nhé.";
     } catch {
       replyText =
-        "Mình đã nhận tin nhắn, hệ thống đang tạm gián đoạn nên sẽ phản hồi lại ngay.";
+        "Dạ em đã nhận tin nhắn, hệ thống đang tạm gián đoạn nên Hải sẽ phản hồi lại bác ngay.";
     }
   }
 
