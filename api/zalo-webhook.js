@@ -893,7 +893,7 @@ async function classifyWithAI(text, history) {
     `Tin khách: "${text}"\nNhãn:`;
 
   try {
-    const raw = await callGemini(prompt, { temperature: 0, maxOutputTokens: 30, timeoutMs: 4000 });
+    const raw = await callGemini(prompt, { temperature: 0, maxOutputTokens: 120, timeoutMs: 4000 });
     const m = String(raw).toUpperCase().match(/\b(SELL|BUY|TRANSFER|PRICE|OTHER)\b/);
     return m ? m[1] : "OTHER";
   } catch {
@@ -1105,19 +1105,27 @@ function resumeAsk(s) {
   return `Dạ lâu rồi em chưa trao đổi với anh/chị. Anh/chị còn muốn ${side}${qty} không ạ?`;
 }
 
-async function buildGeneralReply(text, history, isFirst, intent) {
+async function buildGeneralReply(text, history, isFirst, intent, state = null) {
   const recent = history
-    .slice(-4)
+    .slice(-6)
     .map((r) => `Khách: ${r.user_text || ""}\nTrợ lý: ${r.reply_text || ""}`)
     .join("\n");
+
+  const stateHint = state
+    ? `Trạng thái hiện tại: nhu cầu=${state.side || "chưa rõ"}, số VPoint=${state.quantity ?? "chưa rõ"}, giai đoạn=${state.stage}, đã có SĐT=${Boolean(state.collected?.phone)}.`
+    : "";
 
   const prompt = [
     "Bạn là trợ lý Zalo của A Hải, hỗ trợ khách về VPoint.",
     "Khách có thể viết sai chính tả hoặc không dấu, hãy hiểu đúng ý.",
-    "Nói chuyện tự nhiên, thân thiện, ngắn gọn. Không ép khách bán điểm, tối đa một câu hỏi.",
+    "Nói chuyện tự nhiên, thân thiện, ngắn gọn (2-4 câu). Không ép khách bán điểm, tối đa một câu hỏi.",
     "Không tự đưa số điện thoại hay số tài khoản. Không bịa giá, chính sách hay cam kết.",
+    state && !state.collected?.phone
+      ? "Chưa có SĐT khách: tuyệt đối không hứa 'anh Hải sẽ gọi lại/liên hệ sớm nhất'."
+      : "",
     PRONOUN_RULE,
     `Chủ đề: ${intent}.`,
+    stateHint,
     isFirst ? `Mở đầu bằng đúng câu: "${GREETING}"` : "",
     recent ? `Ngữ cảnh gần đây:\n${recent}` : "",
     `Tin khách: "${text}"`,
@@ -1244,7 +1252,100 @@ async function buildReply(r, { text, history, isFirst }) {
       return g("Dạ không có gì ạ. Anh/chị cần thêm gì cứ nhắn em nhé ạ.");
 
     default:
-      return withResolution(await buildGeneralReply(text, history, isFirst, r.intent));
+      return withResolution(await buildGeneralReply(text, history, isFirst, r.intent, s));
+  }
+}
+
+
+// Các intent giữ nguyên phản hồi gốc (đã do Gemini tạo hoặc cần cố định ngắn gọn).
+const SKIP_POLISH_INTENTS = new Set([
+  "GENERAL",
+  "ADMIN_HANDLING",
+  "MEDIA_RECEIPT",
+  "VPOINT_TRANSFER",
+]);
+
+function extractPctTokens(s) {
+  const out = new Set();
+  for (const m of String(s || "").matchAll(/\d{2,3}(?:[.,]\d{1,2})?\s*%/g)) {
+    out.add(m[0].replace(/\s+/g, "").replace(",", "."));
+  }
+  return out;
+}
+
+// Dùng Gemini viết lại câu trả lời mẫu cho tự nhiên theo ngữ cảnh hội thoại
+// nhưng khóa chặt số % giá, số điện thoại và quy tắc nghiệp vụ.
+async function polishReplyWithGemini(draftReply, { text, history, state, intent, isFirst }) {
+  if (!draftReply || SKIP_POLISH_INTENTS.has(intent)) return draftReply;
+  if (String(process.env.GEMINI_POLISH || "true").toLowerCase() === "false") return draftReply;
+
+  const recent = history
+    .slice(-6)
+    .map((r) => `Khách: ${r.user_text || ""}\nTrợ lý: ${r.reply_text || ""}`)
+    .join("\n");
+
+  const hasPhone = Boolean(state?.collected?.phone);
+  const c = state?.collected || {};
+  const prompt = [
+    "Bạn là trợ lý Zalo thân thiện của anh Hải, chuyên hỗ trợ mua bán VPoint (VinClub).",
+    "Nhiệm vụ: dựa vào lịch sử chat và tin khách vừa nhắn, viết lại 'Câu trả lời gốc' cho TỰ NHIÊN, ấm áp, đúng ngữ cảnh như người thật nhắn Zalo (2-4 câu ngắn, không máy móc, không lặp rập khuôn).",
+    "QUY TẮC BẮT BUỘC:",
+    `1. ${PRONOUN_RULE}`,
+    "2. GIỮ NGUYÊN tuyệt đối mọi con số (số VPoint, mức %, số tiền VND) và số điện thoại có trong 'Câu trả lời gốc'. Không được tự bịa giá, không đổi mức %, không thêm số điện thoại hay số tài khoản lạ.",
+    "3. Không dùng markdown (**bold**, gạch đầu dòng, ký hiệu #).",
+    !hasPhone
+      ? "4. Khách CHƯA để lại SĐT: tuyệt đối KHÔNG hứa 'anh Hải sẽ liên hệ/gọi lại sớm nhất'; phải mời khách để lại SĐT hoặc gọi trực tiếp số có trong 'Câu trả lời gốc'."
+      : "4. Khách ĐÃ để lại SĐT: có thể xác nhận đã có SĐT và nhắc anh Hải sẽ liên hệ sớm.",
+    isFirst ? `5. Đây là tin mở đầu, hãy giữ câu chào "${GREETING}".` : "",
+    "",
+    `Trạng thái đơn: nhu cầu=${state?.side || "chưa rõ"}, số VPoint=${state?.quantity ?? "chưa rõ"}, giai đoạn=${state?.stage || "NONE"}, SĐT=${c.phone ? "đã có" : "chưa có"}, ngân hàng=${c.bank_name || "chưa có"}, STK=${c.account ? "đã có" : "chưa có"}, intent=${intent}.`,
+    recent ? `Lịch sử chat gần đây:\n${recent}` : "",
+    `Khách vừa nhắn: "${text}"`,
+    `Câu trả lời gốc (giữ đúng dữ kiện & ý chính):\n${draftReply}`,
+    "",
+    "Chỉ trả về đúng tin nhắn gửi cho khách (không giải thích thêm):",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  try {
+    const out = await callGemini(prompt, { temperature: 0.45, maxOutputTokens: 320, timeoutMs: 4500 });
+    if (!out || out.length < 8) return draftReply;
+
+    // Guard 1: Không cho Gemini tự bịa mức % khác mức có trong câu trả lời gốc.
+    const allowedPct = extractPctTokens(draftReply);
+    const actualPct = extractPctTokens(out);
+    for (const p of actualPct) {
+      if (!allowedPct.has(p)) {
+        console.warn("[Gemini polish] Rejected unexpected %:", p);
+        return draftReply;
+      }
+    }
+
+    // Guard 2: Không cho Gemini tự đưa số điện thoại khác ngoài ADMIN_SUPPORT_PHONE.
+    const phonesInOut = out.match(/0\d{8,10}/g) || [];
+    for (const ph of phonesInOut) {
+      if (ph !== ADMIN_SUPPORT_PHONE && ph !== c.phone) {
+        console.warn("[Gemini polish] Rejected unexpected phone:", ph);
+        return draftReply;
+      }
+    }
+
+    // Guard 3: Nếu chưa có SĐT, không cho Gemini tự hứa anh Hải sẽ gọi/liên hệ.
+    if (!hasPhone && /anh hải sẽ (liên hệ|gọi|nhắn)/i.test(out)) {
+      console.warn("[Gemini polish] Rejected false callback promise without phone");
+      return draftReply;
+    }
+
+    // Guard 4: Đảm bảo câu gốc có SĐT hỗ trợ thì bản viết lại không đánh mất SĐT.
+    if (draftReply.includes(ADMIN_SUPPORT_PHONE) && !out.includes(ADMIN_SUPPORT_PHONE)) {
+      return `${out.trim()}\nAnh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+    }
+
+    return out.trim();
+  } catch (e) {
+    console.warn("[Gemini polish] fallback to draft:", e?.message || e);
+    return draftReply;
   }
 }
 
@@ -1276,7 +1377,15 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
   const isFirst = !st0.exists && history.length === 0;
   const r = await decide(st0, text, hasMedia, history);
 
-  const replyText = enforcePronouns(await buildReply(r, { text, history, isFirst }));
+  const draftReply = await buildReply(r, { text, history, isFirst });
+  const naturalReply = await polishReplyWithGemini(draftReply, {
+    text,
+    history,
+    state: r.next,
+    intent: r.intent,
+    isFirst,
+  });
+  const replyText = enforcePronouns(naturalReply);
   const sent = await sendZaloMessage(chatId, replyText);
 
   for (const note of r.forward) await forwardToAdmin(note);
