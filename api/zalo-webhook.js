@@ -652,13 +652,19 @@ export async function decide(st0, text, hasMedia, history = []) {
     sig = signalsOf(s, body, norm0);
   }
 
-  // 3. Đã chuyển anh Hải: chỉ ghi nhận thông tin, không tự báo giá.
+  // 3. Đã chuyển anh Hải: ghi nhận thông tin & LUÔN nhắc anh Hải khi khách nhắn lại.
   if (s.stage === STAGE.HANDOFF) {
     const changed = sig.contact.any && mergeContact(s, sig.contact);
+    const snippet = String(text || "").trim().slice(0, 200);
+    const reason = changed
+      ? `Khách bổ sung thông tin${snippet ? `: "${snippet}"` : ""}`
+      : s.collected.phone
+        ? `Khách nhắn lại khi đang chờ anh Hải liên hệ${snippet ? `: "${snippet}"` : ""}`
+        : `Khách nhắn lại nhưng CHƯA có SĐT${snippet ? `: "${snippet}"` : ""}`;
     return finish(
       changed ? "VPOINT_HANDOFF" : "VPOINT_HANDOFF_WAIT",
       s,
-      changed ? [handoffNote(s, "Khách bổ sung thông tin")] : [],
+      [handoffNote(s, reason)],
       false
     );
   }
@@ -1054,15 +1060,25 @@ function paymentAsk(s) {
   );
 }
 
+// Chỉ hứa "anh Hải sẽ liên hệ" khi đã có số điện thoại của khách.
 function handoffReply(s, asked) {
-  const hasPhone = s.collected.phone ? "Dạ em đã ghi nhận số điện thoại của anh/chị ạ. " : "";
-  if (asked) {
+  const hasPhone = Boolean(s.collected && s.collected.phone);
+  if (!hasPhone) {
     return (
-      `${hasPhone}Dạ để em chuyển anh Hải hỗ trợ trực tiếp anh/chị ạ. ` +
-      `Anh/chị để lại số điện thoại để anh Hải gọi lại, hoặc liên hệ trực tiếp ${ADMIN_LINE} nhé ạ.`
+      `Dạ để anh Hải liên hệ hỗ trợ trực tiếp, anh/chị cho em xin số điện thoại nhé ạ. ` +
+      `Hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} để được hỗ trợ nhanh ạ.`
     );
   }
-  return `${hasPhone}Dạ anh Hải sẽ liên hệ anh/chị sớm nhất ạ. Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} nhé ạ.`;
+  if (asked) {
+    return (
+      `Dạ em đã ghi nhận số điện thoại của anh/chị và chuyển anh Hải hỗ trợ trực tiếp ạ. ` +
+      `Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} nhé ạ.`
+    );
+  }
+  return (
+    `Dạ em đã có số điện thoại của anh/chị rồi ạ, em nhắc lại để anh Hải liên hệ anh/chị sớm nhất nhé ạ. ` +
+    `Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`
+  );
 }
 
 function resumeAsk(s) {
