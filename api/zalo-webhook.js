@@ -1,5 +1,5 @@
 // api/zalo-webhook.js
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
 
 function getHeader(req, name) {
   const target = name.toLowerCase();
@@ -23,15 +23,24 @@ function parseJsonBody(req) {
 }
 
 function extractZaloMessage(payload) {
-  const messageObj = payload?.message || payload?.data?.message || payload?.data || {};
-  const senderObj = payload?.sender || payload?.data?.sender || messageObj?.from || {};
+  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+  const messageObj = data?.message || payload?.message || {};
+  const senderObj = data?.sender || payload?.sender || messageObj?.from || {};
 
-  const text = messageObj?.text || messageObj?.msg || payload?.text || "";
+  const text =
+    messageObj?.text ??
+    messageObj?.msg ??
+    data?.text ??
+    payload?.text ??
+    "";
+
   const chatId =
-    messageObj?.chat?.id ||
-    senderObj?.id ||
-    payload?.chat_id ||
-    payload?.user_id ||
+    messageObj?.chat?.id ??
+    senderObj?.id ??
+    data?.chat_id ??
+    data?.user_id ??
+    payload?.chat_id ??
+    payload?.user_id ??
     "";
 
   return {
@@ -57,30 +66,14 @@ async function callGemini(promptText) {
       "x-goog-api-key": apiKey,
     },
     body: JSON.stringify({
-      contents: [
-        {
-          role: "user",
-          parts: [{ text: promptText }],
-        },
-      ],
-      generationConfig: {
-        temperature: 0.4,
-        maxOutputTokens: 600,
-      },
+      contents: [{ role: "user", parts: [{ text: promptText }] }],
+      generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
     }),
   });
 
   const rawText = await response.text();
   if (!response.ok) {
-    console.error(
-      "[Gemini] API generateContent trả lỗi HTTP.",
-      JSON.stringify({
-        status: response.status,
-        model: GEMINI_MODEL,
-        authMode: "x-goog-api-key",
-        message: rawText,
-      })
-    );
+    console.error("[Gemini] HTTP error:", response.status, rawText.slice(0, 400));
     throw new Error(`Gemini HTTP ${response.status}`);
   }
 
@@ -116,7 +109,10 @@ async function fetchBangGiaFallback() {
         Authorization: `Bearer ${supabaseKey}`,
       },
     });
-    if (!res.ok) return "";
+    if (!res.ok) {
+      console.error("[Supabase] bang_gia HTTP:", res.status);
+      return "";
+    }
     const rows = await res.json();
     if (!Array.isArray(rows) || rows.length === 0) return "";
     return rows
@@ -130,24 +126,28 @@ async function fetchBangGiaFallback() {
 
 async function sendZaloMessage(chatId, text) {
   const botToken = (process.env.ZALO_BOT_TOKEN || "").trim();
-  if (!botToken || !chatId || !text) return;
+  if (!botToken || !chatId || !text) {
+    console.warn("[Zalo] Skip send:", {
+      hasToken: Boolean(botToken),
+      hasChatId: Boolean(chatId),
+      hasText: Boolean(text),
+    });
+    return false;
+  }
 
   const url = `https://bot-api.zalo.me/bot${encodeURIComponent(botToken)}/sendMessage`;
   const res = await fetch(url, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-    }),
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: chatId, text }),
   });
 
   if (!res.ok) {
     const errBody = await res.text().catch(() => "");
-    console.error("[Zalo] sendMessage lỗi HTTP:", res.status, errBody);
+    console.error("[Zalo] sendMessage HTTP:", res.status, errBody.slice(0, 400));
+    return false;
   }
+  return true;
 }
 
 export default async function handler(req, res) {
@@ -167,6 +167,7 @@ export default async function handler(req, res) {
   ).trim();
 
   if (expectedSecret && receivedSecret !== expectedSecret) {
+    console.warn("[Webhook] Secret mismatch");
     return res.status(401).json({ ok: false, error: "Unauthorized" });
   }
 
@@ -174,6 +175,7 @@ export default async function handler(req, res) {
   const { text, chatId } = extractZaloMessage(payload);
 
   if (!text) {
+    console.log("[Webhook] Ignored payload without text, keys:", Object.keys(payload || {}));
     return res.status(200).json({ ok: true, ignored: true });
   }
 
@@ -182,8 +184,8 @@ export default async function handler(req, res) {
 
   try {
     const prompt = isPriceQuery
-      ? `Khách hỏi trên Zalo: "${text}". Hãy trả lời ngắn gọn, lịch sự bằng tiếng Việt về bảng giá VPoint (nếu thiếu số liệu cụ thể thì báo đang cập nhật).`
-      : `Bạn là trợ lý VPoint của Nguyễn Văn Hải. Trả lời ngắn gọn, tự nhiên bằng tiếng Việt cho tin nhắn: "${text}"`;
+      ? `Khách hỏi trên Zalo: "${text}". Trả lời ngắn gọn, lịch sự bằng tiếng Việt về bảng giá VPoint (nếu thiếu số liệu cụ thể thì báo đang cập nhật).`
+      : `Bạn là trợ lý VPoint của Hải. Trả lời ngắn gọn, tự nhiên bằng tiếng Việt cho tin nhắn: "${text}"`;
 
     replyText = await callGemini(prompt);
   } catch {
@@ -197,11 +199,6 @@ export default async function handler(req, res) {
     }
   }
 
-  try {
-    await sendZaloMessage(chatId, replyText);
-  } catch (e) {
-    console.error("[Webhook] sendZaloMessage fetch failed:", e?.message || e);
-  }
-
-  return res.status(200).json({ ok: true });
+  const sent = await sendZaloMessage(chatId, replyText);
+  return res.status(200).json({ ok: true, sent });
 }
