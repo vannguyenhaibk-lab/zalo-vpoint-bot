@@ -7,8 +7,8 @@ import {
   fetchWithTimeout,
   getHeader,
   getSupabaseConfig,
+  logAndNotify,
   parseJsonBody,
-  saveMessageLog,
   sendZaloMessage,
 } from "../lib/core.js";
 
@@ -152,6 +152,7 @@ function detectIntent(text, hasMedia, history) {
   const t = String(text || "").toLowerCase();
 
   if (/vpoint|điểm vin|tỷ giá|bảng giá|thu mua|vinclub|giá/.test(t)) return "VPOINT_PRICE";
+  if (/điểm|vpoint/.test(t) && extractVPointAmount(t) !== null) return "VPOINT_PRICE";
   if (/vinschool|học phí|đóng học|biên lai/.test(t)) return "VINSCHOOL";
   if (/vinfast|voucher xe|mua xe|vf\s*\d/.test(t)) return "VINFAST";
   if (/vinmec|gói khám|khám bệnh|thẻ sức khỏe/.test(t)) return "VINMEC";
@@ -331,7 +332,7 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
   const sent = await sendZaloMessage(chatId, replyText);
 
   await ensureConversation(chatId);
-  await saveMessageLog({
+  await logAndNotify({
     message_id: messageId || null,
     chat_id: chatId,
     intent,
@@ -376,6 +377,13 @@ export default async function handler(req, res) {
   if (!parsed.chatId) {
     console.log("[Webhook] Ignored payload without chatId, keys:", Object.keys(payload || {}));
     return res.status(200).json({ ok: true, ignored: true, reason: "missing_chat_id" });
+  }
+
+  console.log("[Webhook] incoming chatId:", parsed.chatId);
+
+  const adminId = (process.env.ADMIN_CHAT_ID || "").trim();
+  if (adminId && parsed.chatId === adminId) {
+    return res.status(200).json({ ok: true, ignored: true, reason: "admin" });
   }
 
   if (!parsed.text && !parsed.hasMedia) {
