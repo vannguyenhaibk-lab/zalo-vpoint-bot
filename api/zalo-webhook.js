@@ -1,3 +1,4 @@
+
 // api/zalo-webhook.js
 import {
   GREETING,
@@ -30,7 +31,11 @@ const MAX_VPOINT = 10000000;
 
 const PRONOUN_RULE =
   'Xưng "em" và gọi khách là "anh/chị". Tuyệt đối không dùng "bạn", "bác", "mình", "tôi".';
-const FALLBACK_GENERAL = "Dạ em đã nhận tin nhắn, A Hải sẽ phản hồi anh/chị sớm nhất ạ.";
+
+// Không hứa anh Hải phản hồi hoặc gọi lại trong câu trả lời dự phòng.
+const FALLBACK_GENERAL =
+  "Dạ em đã nhận được tin nhắn của anh/chị ạ. Em sẵn sàng hỗ trợ anh/chị nhé.";
+
 const ASK_SIDE = "Dạ anh/chị đang muốn mua hay bán VPoint ạ?";
 const ASK_AMOUNT = "Dạ anh/chị đang có khoảng bao nhiêu VPoint ạ?";
 const ASK_PURPOSE = "Dạ anh/chị đang cần mua VPoint để làm gì ạ, mua xe hay đóng học ạ?";
@@ -40,10 +45,11 @@ const ASK_BUY_PRICE = "Dạ anh/chị muốn mua ở mức giá nào ạ, để 
 const ADMIN_LINE = `anh Hải số ${ADMIN_SUPPORT_PHONE}`;
 const CONTACT_LINE = `Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} để chốt nhanh ạ.`;
 const RESOLUTION_LINE =
-  `Nếu anh/chị cần hỗ trợ thêm, anh/chị để lại số điện thoại để anh Hải gọi lại tư vấn, ` +
-  `hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+  `Nếu anh/chị cần anh Hải hỗ trợ trực tiếp, anh/chị để lại số điện thoại để em ghi nhận nhé ạ. ` +
+  `Hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
 
-// Tin đã được báo anh Hải bằng tin riêng: không gửi thêm "[Bot báo cáo]" để tránh trùng.
+// Các intent đã có tin nhắn riêng gửi admin.
+// Không gửi thêm "[Bot báo cáo]" để tránh trùng.
 const NOTIFY_HANDLED = new Set([
   "VPOINT_BANK_INFO",
   "VPOINT_SELL_PAYMENT",
@@ -52,10 +58,18 @@ const NOTIFY_HANDLED = new Set([
   "VPOINT_HANDOFF_WAIT",
   "VPOINT_PRICE_ESCALATE",
   "VPOINT_BUY_PRICE_ESCALATE",
+  "VPOINT_DONE_REPEAT",
+]);
+
+const CALLBACK_INTENTS = new Set([
+  "VPOINT_BANK_INFO",
+  "VPOINT_DONE_REPEAT",
+  "VPOINT_HANDOFF",
+  "VPOINT_HANDOFF_WAIT",
 ]);
 
 const QUOTED_STAGES = new Set([STAGE.SELL_QUOTED, STAGE.SELL_PRICE_ASK]);
-const BUY_PRICE_STAGES = new Set([STAGE.BUY_QUOTED, STAGE.BUY_ASK_AMOUNT, STAGE.BUY_PRICE_ASK]);
+const BUY_PRICE_STAGES = new Set([STAGE.BUY_QUOTED, STAGE.BUY_ASK_AMOUNT, STAGE.BUY_ASK_PRICE]);
 
 // ---------- Regex (đã bỏ dấu) ----------
 
@@ -120,7 +134,7 @@ const BANKS = [
   { name: "Public Bank", aliases: ["public bank"] },
 ];
 
-// Số điện thoại: (0 hoặc +84) + đầu số 3/5/7/8/9 + 8 số, cho phép khoảng trắng hoặc dấu chấm/gạch.
+// Số điện thoại: (0 hoặc +84) + đầu số 3/5/7/8/9 + 8 số.
 const PHONE_CAND_RE = /(?<!\d)(?:\+?84|0)\d(?:[\s.\-]?\d){8}(?!\d)/g;
 // Số tài khoản: 8 đến 19 chữ số liền nhau.
 const ACCOUNT_CAND_RE = /(?<!\d)\d{8,19}(?!\d)/g;
@@ -167,14 +181,17 @@ function editDistance(a, b) {
   for (let i = 1; i <= m; i++) {
     const cur = [i];
     for (let j = 1; j <= n; j++) {
-      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      cur[j] = Math.min(
+        prev[j] + 1,
+        cur[j - 1] + 1,
+        prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1)
+      );
     }
     prev = cur;
   }
   return prev[n];
 }
 
-// Từ có phải cách viết (đúng hoặc sai) của VPoint / VinClub / điểm không.
 function isPointToken(tok) {
   const s = squeeze(tok);
   if (s === "diem") return true;
@@ -187,7 +204,6 @@ function hasPointWord(norm) {
   return norm.split(" ").some(isPointToken);
 }
 
-// Đọc số viết bằng chữ (đã bỏ dấu): "ba nghin", "nam chuc nghin", "ba tram muoi".
 export function parseVietNumber(norm) {
   let total = 0;
   let cur = 0;
@@ -229,8 +245,6 @@ export function parseVietNumber(norm) {
   return found ? total : 0;
 }
 
-// Số lượng VPoint trong đoạn văn. small = true thì nhận cả số 3 chữ số và số viết bằng chữ.
-// Chỉ đọc số tối đa 7 chữ số, nên số tài khoản (8 chữ số trở lên) không bị nhận nhầm.
 export function extractAmount(text, small) {
   const t = String(text || "")
     .toLowerCase()
@@ -254,14 +268,12 @@ export function extractAmount(text, small) {
   return null;
 }
 
-// Mức giá khách nêu (ví dụ "95%", "95 phần trăm"). Trả về số nguyên hoặc null.
 export function extractPercent(text) {
   const m = stripAccents(text).match(PCT_RE);
   if (!m) return null;
   return Math.round(parseFloat(m[1].replace(",", ".")));
 }
 
-// Bỏ phần mức giá khỏi tin, để không bị nhầm thành số lượng.
 export function removePercent(text) {
   return String(text || "").replace(PCT_REMOVE_RE, " ");
 }
@@ -275,6 +287,13 @@ function wordCount(norm) {
 }
 
 // ---------- Số điện thoại, số tài khoản, ngân hàng ----------
+
+function normalizePhone(value) {
+  const digits = String(value || "").replace(/\D/g, "");
+  if (digits.startsWith("84") && digits.length === 11) return digits;
+  if (digits.length === 10 && digits.startsWith("0")) return digits;
+  return "";
+}
 
 function isValidPhone(d) {
   return /^(0[35789]\d{8}|84[35789]\d{8})$/.test(d);
@@ -446,7 +465,6 @@ function isPointTransfer(norm) {
   return Boolean(m && isPointToken(m[2]));
 }
 
-// Báo giá bán: quyết định giai đoạn tiếp theo. Tự hỏi mức giá khi bán từ 50k đến 100k.
 function sellQuoteIntent(s) {
   s.stage = STAGE.SELL_QUOTED;
   s.transaction_status = "quoted";
@@ -552,7 +570,6 @@ function escalateBuy(s, want) {
   };
 }
 
-// Xử lý mức giá khách nêu và phàn nàn về giá. Trả về null nếu không liên quan đến giá.
 function priceRoute(s, pct, norm, sig) {
   if (sig.contact.any) return null;
 
@@ -565,7 +582,6 @@ function priceRoute(s, pct, norm, sig) {
       s.collected.price_wanted = want;
       s.price_interest = want;
       if (s.quantity == null) {
-        // Khách nêu mức trước khi có số lượng: nhớ lại, đánh giá khi có số.
         s.collected.price_pending = want;
         return null;
       }
@@ -617,7 +633,7 @@ function priceRoute(s, pct, norm, sig) {
   return null;
 }
 
-// Quyết định intent và trạng thái tiếp theo cho một tin nhắn. Không gọi DB, dễ kiểm thử.
+// Quyết định intent và trạng thái tiếp theo cho một tin nhắn.
 export async function decide(st0, text, hasMedia, history = []) {
   const chatId = st0.chat_id;
   const pct = extractPercent(text);
@@ -628,7 +644,6 @@ export async function decide(st0, text, hasMedia, history = []) {
 
   let sig = signalsOf(st0, body, norm0);
 
-  // 1. Khách quay lại sau hơn 7 ngày: hỏi xác nhận trước khi tiếp tục.
   if (isStale(st0) && isActive(st0.stage) && st0.stage !== STAGE.RESUME && !sig.hasSignal) {
     const next = clone(st0);
     next.collected.resume_stage = st0.stage;
@@ -639,7 +654,6 @@ export async function decide(st0, text, hasMedia, history = []) {
 
   let s = clone(st0);
 
-  // 2. Trả lời câu hỏi xác nhận tiếp tục.
   if (s.stage === STAGE.RESUME) {
     if (NO_RE.test(norm0) && !sig.hasSignal) {
       s = freshState(chatId);
@@ -652,7 +666,7 @@ export async function decide(st0, text, hasMedia, history = []) {
     sig = signalsOf(s, body, norm0);
   }
 
-  // 3. Đã chuyển anh Hải: ghi nhận thông tin & LUÔN nhắc anh Hải khi khách nhắn lại.
+  // Khách đang ở trạng thái chờ anh Hải xử lý.
   if (s.stage === STAGE.HANDOFF) {
     const changed = sig.contact.any && mergeContact(s, sig.contact);
     const snippet = String(text || "").trim().slice(0, 200);
@@ -669,7 +683,6 @@ export async function decide(st0, text, hasMedia, history = []) {
     );
   }
 
-  // 4. Khách hủy hoặc thoát luồng.
   if (isActive(s.stage) && CANCEL_RE.test(norm0) && !sig.explicit && !sig.contact.any && sig.amount === null) {
     s.stage = STAGE.CLOSED;
     s.transaction_status = "closed";
@@ -697,17 +710,14 @@ export async function decide(st0, text, hasMedia, history = []) {
 
   if (THANKS_RE.test(norm0) && !sig.hasSignal) return finish("GENERAL_THANKS", s, [], false);
 
-  // Đã kết thúc luồng cũ mà khách bắt đầu việc mới: làm mới trạng thái.
   if (s.stage === STAGE.CLOSED && (sig.explicit || sig.amount !== null || sig.pointWord)) {
     s = freshState(chatId);
     sig = signalsOf(s, body, norm0);
   }
 
-  // 5. Mức giá khách nêu hoặc phàn nàn về giá.
   const pr = priceRoute(s, pct, norm0, sig);
   if (pr) return finish(pr.intent, s, pr.forward, false);
 
-  // 6. Áp dụng tín hiệu: đổi phía, số lượng, thông tin liên hệ.
   const prevStage = s.stage;
   let switched = false;
   if (sig.explicit) {
@@ -750,6 +760,7 @@ export async function decide(st0, text, hasMedia, history = []) {
           forward.push(settlementReport(s));
         } else {
           intent = "VPOINT_DONE_REPEAT";
+          forward.push(handoffNote(s, "Khách nhắn lại sau khi đã hoàn tất giao dịch"));
         }
       } else {
         s.stage = STAGE.SELL_COLLECT;
@@ -775,11 +786,12 @@ export async function decide(st0, text, hasMedia, history = []) {
       intent = "VPOINT_SELL_PAYMENT";
     } else if (prevStage === STAGE.SELL_DONE) {
       intent = "VPOINT_DONE_REPEAT";
+      forward.push(handoffNote(s, "Khách nhắn lại sau khi đã hoàn tất giao dịch"));
     } else {
       intent = sellQuoteIntent(s);
     }
 
-    // 8. Khách mua.
+  // 8. Khách mua.
   } else if (s.side === "buy") {
     const purpose = detectBuyPurpose(norm0);
     if (purpose) s.collected.purpose = purpose === "VPOINT_BUY_CAR" ? "xe" : "đóng học";
@@ -812,7 +824,7 @@ export async function decide(st0, text, hasMedia, history = []) {
       intent = "VPOINT_BUY_ASK";
     }
 
-    // 9. Chưa rõ mua hay bán.
+  // 9. Chưa rõ mua hay bán.
   } else {
     if (sig.contact.any) {
       s.stage = STAGE.SIDE_ASK;
@@ -990,7 +1002,7 @@ function sellQuote(qty) {
   if (qty > LARGE_AMOUNT) {
     return (
       `Dạ với ${fmt(qty)} VPoint (trên 100k), để em kiểm tra lại rồi báo anh/chị ngay ạ. ` +
-      `Anh/chị để lại số điện thoại để anh Hải gọi báo giá chi tiết, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
+      `Anh/chị có thể để lại số điện thoại để em ghi nhận yêu cầu, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
     );
   }
   return `${sellQuoteLine(qty)} Anh/chị đồng ý bán thì cho em biết nhé ạ.`;
@@ -1051,33 +1063,46 @@ function paymentAsk(s) {
   if (got.length === 0) {
     return (
       `Dạ anh/chị chốt bán thì gửi giúp em ${miss.join(", ")} (kèm tên chủ tài khoản) ` +
-      `để em chuyển cho A Hải xử lý nhé ạ. ${CONTACT_LINE}`
+      `để em ghi nhận thông tin giao dịch nhé ạ. ${CONTACT_LINE}`
     );
   }
   return (
-    `Dạ em đã ghi nhận ${got.join(", ")} và gửi cho anh Hải rồi ạ. ` +
+    `Dạ em đã ghi nhận ${got.join(", ")} ạ. ` +
     `Anh/chị gửi thêm giúp em ${miss.join(", ")} nhé ạ. ${CONTACT_LINE}`
   );
 }
 
-// Chỉ hứa "anh Hải sẽ liên hệ" khi đã có số điện thoại của khách.
-function handoffReply(s, asked) {
-  const hasPhone = Boolean(s.collected && s.collected.phone);
+// Chỉ xác nhận anh Hải liên hệ khi đã có số điện thoại hợp lệ
+// và thông báo riêng cho anh Hải đã gửi thành công.
+function handoffReply(s, asked, allowCallback = false) {
+  const phone = normalizePhone(s.collected?.phone);
+  const hasPhone = Boolean(phone && isValidPhone(phone));
+
   if (!hasPhone) {
     return (
-      `Dạ để anh Hải liên hệ hỗ trợ trực tiếp, anh/chị cho em xin số điện thoại nhé ạ. ` +
+      `Dạ để anh Hải hỗ trợ trực tiếp, anh/chị cho em xin số điện thoại nhé ạ. ` +
       `Hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} để được hỗ trợ nhanh ạ.`
     );
   }
+
+  if (!allowCallback) {
+    return (
+      `Dạ em đã ghi nhận số điện thoại của anh/chị ạ. ` +
+      `Hiện em chưa chuyển được yêu cầu cho anh Hải. ` +
+      `Anh/chị vui lòng liên hệ trực tiếp ${ADMIN_LINE} để được hỗ trợ nhé ạ.`
+    );
+  }
+
   if (asked) {
     return (
-      `Dạ em đã ghi nhận số điện thoại của anh/chị và chuyển anh Hải hỗ trợ trực tiếp ạ. ` +
+      `Dạ em đã ghi nhận số điện thoại và chuyển yêu cầu cho anh Hải hỗ trợ trực tiếp ạ. ` +
       `Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} nhé ạ.`
     );
   }
+
   return (
-    `Dạ em đã có số điện thoại của anh/chị rồi ạ, em nhắc lại để anh Hải liên hệ anh/chị sớm nhất nhé ạ. ` +
-    `Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`
+    `Dạ em đã có số điện thoại của anh/chị rồi ạ. ` +
+    `Em đã chuyển lời nhắn để anh Hải liên hệ anh/chị sớm nhất nhé ạ.`
   );
 }
 
@@ -1098,6 +1123,8 @@ async function buildGeneralReply(text, history, isFirst, intent) {
     "Khách có thể viết sai chính tả hoặc không dấu, hãy hiểu đúng ý.",
     "Nói chuyện tự nhiên, thân thiện, ngắn gọn. Không ép khách bán điểm, tối đa một câu hỏi.",
     "Không tự đưa số điện thoại hay số tài khoản. Không bịa giá, chính sách hay cam kết.",
+    "Tuyệt đối không tự hứa anh Hải sẽ gọi điện, liên hệ lại hoặc phản hồi khách.",
+    "Không được nói đã chuyển yêu cầu cho anh Hải nếu hệ thống chưa xác nhận chuyển thành công.",
     PRONOUN_RULE,
     `Chủ đề: ${intent}.`,
     isFirst ? `Mở đầu bằng đúng câu: "${GREETING}"` : "",
@@ -1114,7 +1141,10 @@ async function buildGeneralReply(text, history, isFirst, intent) {
   }
 }
 
-async function buildReply(r, { text, history, isFirst }) {
+async function buildReply(
+  r,
+  { text, history, isFirst, allowCallback = false, forwardOk = true }
+) {
   const s = r.next;
   const g = (x) => (isFirst ? `${GREETING}\n\n${x}` : x);
   const wanted = s.collected.price_wanted;
@@ -1146,26 +1176,46 @@ async function buildReply(r, { text, history, isFirst }) {
 
     case "VPOINT_PRICE_ESCALATE":
       return g(
-        `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị và chuyển anh Hải xem xét ạ. ` +
-          `Anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} để chốt nhanh ạ.`
+        forwardOk
+          ? `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị và đã chuyển thông tin cho anh Hải xem xét ạ. ` +
+            `Anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} để chốt nhanh ạ.`
+          : `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị nhưng hiện chưa chuyển được thông tin cho anh Hải. ` +
+            `Anh/chị vui lòng liên hệ trực tiếp ${ADMIN_LINE} để được hỗ trợ nhé ạ.`
       );
 
     case "VPOINT_SELL_PAYMENT":
       return paymentAsk(s);
 
     case "VPOINT_BANK_INFO":
+      if (!allowCallback) {
+        return (
+          "Dạ em đã ghi nhận thông tin giao dịch của anh/chị ạ. " +
+          `Anh/chị vui lòng liên hệ trực tiếp ${ADMIN_LINE} để được hỗ trợ nhé ạ.`
+        );
+      }
       return (
-        "Dạ em đã ghi nhận đầy đủ thông tin của anh/chị và chuyển cho A Hải ạ. " +
-        `A Hải sẽ liên hệ anh/chị sớm nhất. Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} nhé ạ.`
+        "Dạ em đã ghi nhận đầy đủ thông tin và chuyển cho anh Hải rồi ạ. " +
+        "Anh Hải sẽ liên hệ anh/chị sớm nhất nhé ạ."
       );
 
     case "VPOINT_DONE_REPEAT":
-      return "Dạ em đã có đủ thông tin của anh/chị, A Hải sẽ liên hệ anh/chị sớm nhất ạ. Anh/chị cần thêm gì cứ nhắn em nhé.";
+      if (!allowCallback) {
+        return (
+          "Dạ em đã ghi nhận thông tin của anh/chị ạ. " +
+          `Anh/chị vui lòng liên hệ trực tiếp ${ADMIN_LINE} nếu cần hỗ trợ thêm nhé ạ.`
+        );
+      }
+      return (
+        "Dạ em đã nhắc anh Hải liên hệ anh/chị sớm nhất ạ. " +
+        "Anh/chị cần thêm gì cứ nhắn em nhé."
+      );
 
     case "VPOINT_CONTACT_ONLY": {
-      const got = "Dạ em đã ghi nhận số điện thoại của anh/chị và gửi cho anh Hải rồi ạ. ";
       const next = s.side ? nextQuestion(s) : ASK_SIDE;
-      return g(got + next.replace(/^Dạ /, ""));
+      return g(
+        "Dạ em đã ghi nhận thông tin của anh/chị ạ. " +
+          next.replace(/^Dạ /, "")
+      );
     }
 
     case "VPOINT_BUY_ASK":
@@ -1197,8 +1247,11 @@ async function buildReply(r, { text, history, isFirst }) {
 
     case "VPOINT_BUY_PRICE_ESCALATE":
       return g(
-        `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị và chuyển anh Hải xem xét ạ. ` +
-          `Anh/chị liên hệ trực tiếp ${ADMIN_LINE} để được báo giá chi tiết nhé ạ.`
+        forwardOk
+          ? `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị và đã chuyển thông tin cho anh Hải xem xét ạ. ` +
+            `Anh/chị liên hệ trực tiếp ${ADMIN_LINE} để được báo giá chi tiết nhé ạ.`
+          : `Dạ em ghi nhận mong muốn ${wanted}% của anh/chị nhưng hiện chưa chuyển được thông tin cho anh Hải. ` +
+            `Anh/chị vui lòng liên hệ trực tiếp ${ADMIN_LINE} để được báo giá chi tiết nhé ạ.`
       );
 
     case "VPOINT_HOW_TO":
@@ -1217,10 +1270,10 @@ async function buildReply(r, { text, history, isFirst }) {
       return resumeAsk(s);
 
     case "VPOINT_HANDOFF":
-      return g(handoffReply(s, true));
+      return g(handoffReply(s, true, allowCallback));
 
     case "VPOINT_HANDOFF_WAIT":
-      return handoffReply(s, false);
+      return handoffReply(s, false, allowCallback);
 
     case "GENERAL_THANKS":
       return g("Dạ không có gì ạ. Anh/chị cần thêm gì cứ nhắn em nhé ạ.");
@@ -1258,11 +1311,72 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
   const isFirst = !st0.exists && history.length === 0;
   const r = await decide(st0, text, hasMedia, history);
 
-  const replyText = enforcePronouns(await buildReply(r, { text, history, isFirst }));
-  const sent = await sendZaloMessage(chatId, replyText);
+  // Lưu trạng thái trước khi gửi thông báo và trả lời khách.
+  const stateSaved = await saveState({
+    ...r.next,
+    chat_id: chatId,
+  });
 
-  for (const note of r.forward) await forwardToAdmin(note);
-  await saveState({ ...r.next, chat_id: chatId });
+  // Chỉ sử dụng số điện thoại hợp lệ.
+  const phoneBefore = normalizePhone(st0.collected?.phone);
+  const phoneNow = normalizePhone(r.next.collected?.phone);
+  const hasValidPhoneBefore = Boolean(phoneBefore && isValidPhone(phoneBefore));
+  const hasValidPhoneNow = Boolean(phoneNow && isValidPhone(phoneNow));
+
+  // Nếu số điện thoại vừa được thu thập, phải lưu thành công mới dùng để hứa liên hệ.
+  // Nếu số đã tồn tại và đọc được từ DB, có thể sử dụng số đã lưu trước đó.
+  const phoneStored =
+    hasValidPhoneNow && (hasValidPhoneBefore || stateSaved);
+
+  // Với intent cần anh Hải liên hệ, luôn phải có thông báo riêng.
+  // VPOINT_DONE_REPEAT trước đây không tạo thông báo nên bổ sung tại đây.
+  if (
+    CALLBACK_INTENTS.has(r.intent) &&
+    phoneStored &&
+    (!Array.isArray(r.forward) || r.forward.length === 0)
+  ) {
+    r.forward = [
+      handoffNote(r.next, "Khách cần anh Hải liên hệ hỗ trợ"),
+    ];
+  }
+
+  // Gửi thông báo cho anh Hải trước khi xác nhận với khách.
+  let forwardOk = true;
+  let forwardAttempted = false;
+
+  for (const note of r.forward || []) {
+    forwardAttempted = true;
+    const ok = await forwardToAdmin(note);
+    if (!ok) forwardOk = false;
+  }
+
+  // Chỉ cho phép xác nhận anh Hải liên hệ khi đủ cả hai điều kiện:
+  // 1. Có số điện thoại hợp lệ đã được lưu.
+  // 2. Gửi thông báo cho anh Hải thành công.
+  const allowCallback =
+    CALLBACK_INTENTS.has(r.intent) &&
+    phoneStored &&
+    forwardAttempted &&
+    forwardOk;
+
+  // Các nhánh báo giá cần chuyển anh Hải xem xét cũng phải gửi thành công.
+  const requiresForward =
+    r.intent === "VPOINT_PRICE_ESCALATE" ||
+    r.intent === "VPOINT_BUY_PRICE_ESCALATE";
+
+  const canConfirmForward = !requiresForward || (forwardAttempted && forwardOk);
+
+  const replyText = enforcePronouns(
+    await buildReply(r, {
+      text,
+      history,
+      isFirst,
+      allowCallback,
+      forwardOk: canConfirmForward,
+    })
+  );
+
+  const sent = await sendZaloMessage(chatId, replyText);
 
   const record = {
     message_id: messageId || null,
@@ -1273,10 +1387,20 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
     reply_text: replyText,
     sent,
   };
-  if (NOTIFY_HANDLED.has(r.intent)) await saveMessageLog(record);
-  else await logAndNotify(record);
 
-  return { intent: r.intent, sent };
+  if (NOTIFY_HANDLED.has(r.intent)) {
+    await saveMessageLog(record);
+  } else {
+    await logAndNotify(record);
+  }
+
+  return {
+    intent: r.intent,
+    sent,
+    stateSaved,
+    forwardOk,
+    allowCallback,
+  };
 }
 
 export default async function handler(req, res) {
@@ -1329,7 +1453,7 @@ export default async function handler(req, res) {
     const result = await handleMessage(parsed);
     return res.status(200).json({ ok: true, ...result });
   } catch (e) {
-    // Lỗi nội bộ (ví dụ không đọc được trạng thái): vẫn trả lời khách, không đổi trạng thái.
+    // Lỗi nội bộ: không được hứa anh Hải sẽ phản hồi hoặc liên hệ.
     console.error("[Webhook] handler failed:", e?.message || e);
     try {
       await sendZaloMessage(parsed.chatId, FALLBACK_GENERAL);
@@ -1347,7 +1471,13 @@ function extractZaloMessage(payload) {
     messageObj?.text ?? messageObj?.msg ?? messageObj?.caption ?? data?.text ?? payload?.text ?? "";
 
   const chatId =
-    messageObj?.chat?.id ?? senderObj?.id ?? data?.chat_id ?? data?.user_id ?? payload?.chat_id ?? payload?.user_id ?? "";
+    messageObj?.chat?.id ??
+    senderObj?.id ??
+    data?.chat_id ??
+    data?.user_id ??
+    payload?.chat_id ??
+    payload?.user_id ??
+    "";
 
   const messageId =
     messageObj?.message_id ??
