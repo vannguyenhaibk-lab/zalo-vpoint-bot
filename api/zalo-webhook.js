@@ -154,6 +154,82 @@ function normalizeText(s) {
     .trim();
 }
 
+// ---------- Nhận diện tên & xưng hô anh / chị từ display_name ----------
+
+const MALE_MIDDLE = new Set(["van", "duc", "huu", "quoc", "cong", "dinh", "trong", "manh", "khac", "tuan", "xuan", "viet", "ba", "tien", "ngoc", "huynh", "nhat", "quang", "the", "duy"]);
+const FEMALE_MIDDLE = new Set(["thi", "thu", "thuy", "ngoc", "dieu", "my", "kieu", "phuong", "nhu", "kim", "bich", "cam", "tuong"]);
+
+const STRONG_MALE_NAMES = new Set([
+  "hai", "hung", "dung", "tuan", "nam", "cuong", "hoang", "long", "phong", "quan", "huy", "dat", "kien", "khang",
+  "son", "tung", "trung", "vu", "viet", "tien", "thang", "hieu", "nghia", "duc", "quang", "tai", "duy",
+  "khoa", "phuc", "loc", "phat", "vinh", "binh", "canh", "chien", "chinh", "chuong", "cong",
+  "duong", "giap", "hao", "hiep", "hoan", "kiet", "lam", "loi", "manh", "nghiep", "nhan", "nhat",
+  "phi", "phu", "phuoc", "quyet", "sang", "sy", "tan", "thai", "thien", "thinh", "tho", "thuan", "toan",
+  "tri", "trieu", "uy", "vung", "dong", "bang", "bac",
+]);
+
+const STRONG_FEMALE_NAMES = new Set([
+  "huong", "lan", "linh", "mai", "trang", "huyen", "thao", "nhung", "yen", "oanh", "quynh", "vy", "vi",
+  "ngan", "tram", "tuyet", "dao", "diep", "nhi", "trinh", "thu", "hanh", "lien", "nga", "bich", "diem",
+  "duyen", "hang", "loan", "ly", "nguyet", "truc", "uyen", "van", "thuy", "chi", "my",
+  "nhu", "phung", "suong", "thoa", "tinh", "xuan", "cuc", "gam", "hien",
+  "hue", "kieu", "kim", "le", "na", "nu", "sen", "tuoi",
+]);
+
+// Trả về "anh", "chị", hoặc null nếu không chắc chắn (giữ nguyên "anh/chị").
+function detectHonorific(displayName) {
+  const norm = normalizeText(displayName);
+  if (!norm) return null;
+  const parts = norm.split(" ").filter(Boolean);
+  if (!parts.length) return null;
+
+  if (parts.some((p) => p === "thi" || p === "me" || p === "co" || p === "chi" || p === "mrs" || p === "ms")) return "chị";
+  if (parts.some((p) => p === "van" || p === "bo" || p === "chu" || p === "anh" || p === "mr")) return "anh";
+
+  const last = parts[parts.length - 1];
+  const middles = parts.slice(1, -1);
+
+  const inMale = STRONG_MALE_NAMES.has(last);
+  const inFemale = STRONG_FEMALE_NAMES.has(last);
+
+  if (inMale && !inFemale) return "anh";
+  if (inFemale && !inMale) return "chị";
+
+  for (const mid of middles) {
+    if (mid === "thi") return "chị";
+    if (mid === "van" || mid === "duc" || mid === "huu" || mid === "quoc" || mid === "cong" || mid === "dinh") return "anh";
+    if (FEMALE_MIDDLE.has(mid) && !MALE_MIDDLE.has(mid)) return "chị";
+    if (MALE_MIDDLE.has(mid) && !FEMALE_MIDDLE.has(mid)) return "anh";
+  }
+
+  return null;
+}
+
+function getCustomerAddress(s, includeName = false) {
+  const c = s?.collected || {};
+  const honorific = c.honorific || null;
+  const name = String(c.display_name || "").trim();
+  const base = honorific || "anh/chị";
+  if (includeName && name) return `${base} ${name}`;
+  return base;
+}
+
+function applyHonorific(text, s) {
+  const honorific = s?.collected?.honorific;
+  if (!honorific) return text;
+  const cap = honorific === "anh" ? "Anh" : "Chị";
+  return String(text || "")
+    .replace(/Anh\/chị/g, cap)
+    .replace(/anh\/chị/g, honorific);
+}
+
+function customerLabel(s) {
+  const c = s?.collected || {};
+  const name = String(c.display_name || "").trim();
+  if (name) return `${name} (chat_id: ${s.chat_id})`;
+  return String(s.chat_id || "chưa rõ");
+}
+
 function squeeze(s) {
   return String(s || "").replace(/(.)\1+/g, "$1");
 }
@@ -470,7 +546,7 @@ function contactNote(chatId, s, c) {
   if (c.account) lines.push(`• Số tài khoản: ${c.account}`);
   return [
     "[Khách gửi thông tin]",
-    `• Khách (chat_id): ${chatId}`,
+    `• Khách: ${customerLabel(s)}`,
     `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : "chưa rõ"}`,
     ...lines,
     "Anh Hải lưu ý để chuẩn bị giao dịch.",
@@ -485,7 +561,7 @@ function settlementReport(s) {
   const payout = rate ? Math.round(((qty * rate) / 100) * VPOINT_UNIT_VND) : null;
   return [
     "[Báo cáo giao dịch BÁN VPoint]",
-    `• Khách (chat_id): ${s.chat_id}`,
+    `• Khách: ${customerLabel(s)}`,
     `• Số điện thoại: ${c.phone || "chưa có"}`,
     `• Ngân hàng: ${c.bank_name || "chưa có"}`,
     `• Số tài khoản: ${c.account || "chưa có"}`,
@@ -503,7 +579,7 @@ function handoffNote(s, reason) {
   const want = s.collected.price_wanted;
   return [
     "[Khách cần anh Hải hỗ trợ trực tiếp]",
-    `• Khách (chat_id): ${s.chat_id}`,
+    `• Khách: ${customerLabel(s)}`,
     `• Nhu cầu: ${side}`,
     `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : "chưa rõ"}`,
     `• Mức khách mong muốn: ${want ? `${want}%` : "chưa có"}`,
@@ -1123,7 +1199,7 @@ async function buildGeneralReply(text, history, isFirst, intent, state = null) {
     state && !state.collected?.phone
       ? "Chưa có SĐT khách: tuyệt đối không hứa 'anh Hải sẽ gọi lại/liên hệ sớm nhất'."
       : "",
-    PRONOUN_RULE,
+    `Xưng "em" và gọi khách là "${getCustomerAddress(state, false)}"${state?.collected?.display_name ? ` (tên khách: ${state.collected.display_name})` : ""}. Tuyệt đối không dùng "bạn", "bác", "mình", "tôi".`,
     `Chủ đề: ${intent}.`,
     stateHint,
     isFirst ? `Mở đầu bằng đúng câu: "${GREETING}"` : "",
@@ -1142,7 +1218,7 @@ async function buildGeneralReply(text, history, isFirst, intent, state = null) {
 
 async function buildReply(r, { text, history, isFirst }) {
   const s = r.next;
-  const g = (x) => (isFirst ? `${GREETING}\n\n${x}` : x);
+  const g = (x) => (isFirst ? `${s.collected?.display_name ? `Dạ em chào ${getCustomerAddress(s, true)} ạ!` : GREETING}\n\n${x}` : x);
   const wanted = s.collected.price_wanted;
 
   switch (r.intent) {
@@ -1290,7 +1366,7 @@ async function polishReplyWithGemini(draftReply, { text, history, state, intent,
     "Bạn là trợ lý Zalo thân thiện của anh Hải, chuyên hỗ trợ mua bán VPoint (VinClub).",
     "Nhiệm vụ: dựa vào lịch sử chat và tin khách vừa nhắn, viết lại 'Câu trả lời gốc' cho TỰ NHIÊN, ấm áp, đúng ngữ cảnh như người thật nhắn Zalo (2-4 câu ngắn, không máy móc, không lặp rập khuôn).",
     "QUY TẮC BẮT BUỘC:",
-    `1. ${PRONOUN_RULE}`,
+    `1. Xưng "em" và gọi khách là "${getCustomerAddress(state, false)}"${state?.collected?.display_name ? ` (tên khách: ${state.collected.display_name}; có thể gọi "${getCustomerAddress(state, true)}" tự nhiên ở câu mở đầu)` : ""}. Tuyệt đối không dùng "bạn", "bác", "mình", "tôi".`,
     "2. GIỮ NGUYÊN tuyệt đối mọi con số (số VPoint, mức %, số tiền VND) và số điện thoại có trong 'Câu trả lời gốc'. Không được tự bịa giá, không đổi mức %, không thêm số điện thoại hay số tài khoản lạ.",
     "3. Không dùng markdown (**bold**, gạch đầu dòng, ký hiệu #).",
     !hasPhone
@@ -1560,7 +1636,7 @@ async function extractInfoFromImage(imageUrl) {
 
 // ---------- Xử lý tin ----------
 
-async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isContactEvent, contactPhone, imageUrl, rawPayload }) {
+async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isContactEvent, contactPhone, imageUrl, displayName, rawPayload }) {
   const [isDuplicate, history, st0] = await Promise.all([
     isDuplicateMessage(messageId),
     fetchRecentChatHistory(chatId, 10),
@@ -1568,6 +1644,17 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
   ]);
 
   if (isDuplicate) return { duplicate: true };
+
+  // Lưu display_name & tự đoán xưng hô anh/chị (chỉ ghi đè khi Zalo gửi tên mới).
+  if (displayName) {
+    st0.collected = st0.collected || {};
+    if (st0.collected.display_name !== displayName) {
+      st0.collected.display_name = displayName;
+      st0.collected.honorific = detectHonorific(displayName);
+    } else if (st0.collected.honorific === undefined) {
+      st0.collected.honorific = detectHonorific(displayName);
+    }
+  }
 
   // Khách đang được anh Hải tiếp quản: bot không tự trả lời.
   if (st0.handoff_human) {
@@ -1592,13 +1679,15 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
   // Không im lặng — nhắc khách gõ thẳng SĐT và báo mẫu payload cho anh Hải/log.
   if (isContactEvent && !contactPhone && !effectiveText) {
     const isUnsupported = /unsupported/i.test(String(rawPayload?.event_name || msgType || ""));
-    const askText = isUnsupported
-      ? `Dạ hiện Zalo chưa hỗ trợ bot đọc trực tiếp danh thiếp (hoặc định dạng này). Anh/chị gõ giúp em số điện thoại bằng chữ (hoặc chụp ảnh màn hình gửi qua đây) để em ghi nhận nhanh nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
-      : `Dạ em đã nhận danh thiếp anh/chị gửi nhưng hệ thống chưa đọc được số bên trong. Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+    const addr = getCustomerAddress(st0, true);
+    const rawAsk = isUnsupported
+      ? `Dạ ${addr} ơi, hiện Zalo chưa hỗ trợ bot đọc trực tiếp danh thiếp (hoặc định dạng này). Anh/chị gõ giúp em số điện thoại bằng chữ (hoặc chụp ảnh màn hình gửi qua đây) để em ghi nhận nhanh nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
+      : `Dạ em đã nhận danh thiếp ${addr} gửi nhưng hệ thống chưa đọc được số bên trong. Anh/chị gõ giúp em số điện thoại bằng chữ nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`;
+    const askText = applyHonorific(rawAsk, st0);
     const sent = await sendZaloMessage(chatId, askText);
     const sample = JSON.stringify(rawPayload || {}).slice(0, 400);
     await forwardToAdmin(`[Danh thiếp chưa đọc được SĐT]
-• Khách (chat_id): ${chatId}
+• Khách: ${customerLabel(st0)}
 • Mẫu dữ liệu: ${sample}`);
     await saveMessageLog({
       message_id: messageId || null,
@@ -1609,6 +1698,7 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
       reply_text: askText,
       sent,
     });
+    await saveState({ ...st0, chat_id: chatId });
     return { intent: "CONTACT_CARD_UNREAD", sent };
   }
 
@@ -1626,7 +1716,7 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
   const isFirst = !st0.exists && history.length === 0;
   const r = await decide(st0, effectiveText, hasMedia, history);
   if (visionNote && r.forward.length === 0) {
-    r.forward.push(`${visionNote}\n• Khách (chat_id): ${chatId}`);
+    r.forward.push(`${visionNote}\n• Khách: ${customerLabel(st0)}`);
   }
 
   const draftReply = await buildReply(r, { text: effectiveText, history, isFirst });
@@ -1637,7 +1727,7 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
     intent: r.intent,
     isFirst,
   });
-  const replyText = enforcePronouns(naturalReply);
+  const replyText = applyHonorific(enforcePronouns(naturalReply), r.next);
   const sent = await sendZaloMessage(chatId, replyText);
 
   for (const note of r.forward) await forwardToAdmin(note);
@@ -1743,6 +1833,15 @@ function extractZaloMessage(payload) {
       ? data.attachments
       : [];
 
+  const displayName = String(
+    messageObj?.from?.display_name ??
+    senderObj?.display_name ??
+    senderObj?.name ??
+    data?.display_name ??
+    payload?.display_name ??
+    ""
+  ).trim();
+
   const msgType = String(messageObj?.message_type || messageObj?.msg_type || data?.msg_type || payload?.event_name || "text").toLowerCase();
   const hasMedia = attachments.length > 0 || Boolean(messageObj?.photo_url) || /photo|image|sticker|file|media|audio|video|voice/.test(msgType);
   const isContactEvent = isContactEventPayload(payload, msgType);
@@ -1762,6 +1861,7 @@ function extractZaloMessage(payload) {
     isContactEvent,
     contactPhone,
     imageUrl,
+    displayName,
     rawPayload: payload,
   };
 }
