@@ -4,6 +4,7 @@ const DEFAULT_ZALO_API_BASE = "https://bot-api.zaloplatforms.com";
 const FOLLOWUP_DELAY_MS = 30 * 60 * 1000;
 const FOLLOWUP_30D_MS = 30 * 24 * 60 * 60 * 1000;
 const MONTHLY_REMINDER_TEXT = "Em vẫn thu vpoint nhé. Có vpoint báo em";
+const GREETING = "Chào anh chị! Em là trợ lý VPoint của A Hải. Em có thể giúp gì cho anh chị?";
 
 const TIMEOUT = {
   supabase: 4000,
@@ -11,6 +12,20 @@ const TIMEOUT = {
   zalo: 6000,
   followupQuery: 6000,
 };
+
+// Quy định xưng hô: bot luôn xưng "em", gọi khách là "anh/chị".
+// Mọi nội dung gửi đi đều qua hàm này để sửa cách xưng sai nếu có.
+function enforcePronouns(text) {
+  const fix = (match, _p1, offset, whole) => {
+    const replacement = /^[A-ZÀ-Ỹ]/.test(match) ? "Anh/Chị" : "anh/chị";
+    return replacement;
+  };
+  return String(text || "")
+    .replace(/(?<![\p{L}])(bạn|bác)(?![\p{L}])/giu, fix)
+    .replace(/(?<![\p{L}])(mình|tôi)(?![\p{L}])/giu, (m) =>
+      /^[A-ZÀ-Ỹ]/.test(m) ? "Em" : "em"
+    );
+}
 
 function getHeader(req, name) {
   const target = name.toLowerCase();
@@ -259,19 +274,17 @@ function buildDeterministicVPointReply(text, history) {
   const amount = extractVPointAmount(text);
   const previousQuote = findPreviousPriceQuote(history);
   const isFirstMessage = !Array.isArray(history) || history.length === 0;
-  const greeting = isFirstMessage ? "Dạ, chào bác!\n\n" : "";
 
   if (!amount) {
-    return (
-      greeting +
-      "Bác đang có bao nhiêu VPoint ạ? Bác chụp giúp mình ảnh màn hình VinClub để dễ đối chiếu nhé."
-    );
+    const ask =
+      "Anh/chị đang có bao nhiêu VPoint ạ? Anh/chị chụp giúp em ảnh màn hình VinClub để đối chiếu nhé.";
+    return isFirstMessage ? `${GREETING}\n\n${ask}` : ask;
   }
 
   if (amount > 100000) {
     return `Dạ với số lượng ${amount.toLocaleString(
       "vi-VN"
-    )} VPoint (trên 100k), để em kiểm tra lại rồi em báo ngay cho bác ạ.`;
+    )} VPoint (trên 100k), để em kiểm tra lại rồi em báo ngay cho anh/chị ạ.`;
   }
 
   const rateLabel = amount >= 10000 ? "92%" : "90%";
@@ -282,12 +295,12 @@ function buildDeterministicVPointReply(text, history) {
   if (previousQuote) {
     const compactOld = previousQuote.replace(/\s+/g, " ").trim().slice(0, 220);
     return (
-      `Dạ giá vẫn chưa thay đổi gì ạ. Báo giá cũ của bác trước đó: "${compactOld}".\n` +
-      `${currentQuoteLine} Bác gửi thêm ảnh VinClub (nếu có) để chốt giao dịch nhé.`
+      `Dạ giá vẫn chưa thay đổi gì ạ. Báo giá cũ của anh/chị trước đó: "${compactOld}".\n` +
+      `${currentQuoteLine} Anh/chị gửi thêm ảnh VinClub (nếu có) để em chốt giao dịch nhé.`
     );
   }
 
-  return greeting + `${currentQuoteLine} Bác chụp giúp mình ảnh VinClub để xác nhận thêm nhé.`;
+  return `${currentQuoteLine} Anh/chị chụp giúp em ảnh VinClub để xác nhận thêm nhé.`;
 }
 
 // Kiểm tra câu Gemini viết lại có đúng tỷ lệ và số lượng, không có số lạ.
@@ -353,7 +366,12 @@ async function callGemini(promptText) {
   );
 }
 
-async function sendZaloMessage(chatId, text) {
+// Quy định chung cho mọi prompt gửi Gemini.
+const PRONOUN_RULE =
+  'Xưng "em" và gọi khách là "anh/chị". Tuyệt đối không dùng "bạn", "bác", "mình", "tôi".';
+
+async function sendZaloMessage(chatId, rawText) {
+  const text = enforcePronouns(rawText);
   const botToken = (process.env.ZALO_BOT_TOKEN || process.env.ZALO_TOKEN || "").trim();
   const apiBase = (process.env.ZALO_BOT_API_BASE || DEFAULT_ZALO_API_BASE)
     .trim()
@@ -501,7 +519,7 @@ async function processFollowups() {
         intent: "FOLLOWUP_30D",
         msg_type: "system_followup",
         user_text: "[AUTO_FOLLOWUP_30D]",
-        reply_text: MONTHLY_REMINDER_TEXT,
+        reply_text: enforcePronouns(MONTHLY_REMINDER_TEXT),
         sent,
       });
       if (sent) sent30d++;
@@ -518,7 +536,7 @@ async function processFollowups() {
       !/(90%|92%|trên 100k)/i.test(lastReply);
 
     if (askedVPoint) {
-      const replyText = "Thế nay bác có bao nhiêu điểm ạ?";
+      const replyText = "Dạ anh/chị có bao nhiêu VPoint ạ?";
       const sent = await sendZaloMessage(chatId, replyText);
       await saveMessageLog({
         message_id: `followup1_${chatId}_${Math.floor(now / 60000)}`,
@@ -526,7 +544,7 @@ async function processFollowups() {
         intent: "FOLLOWUP_1",
         msg_type: "system_followup",
         user_text: "[AUTO_FOLLOWUP_1]",
-        reply_text: replyText,
+        reply_text: enforcePronouns(replyText),
         sent,
       });
       if (sent) sent30m++;
@@ -543,7 +561,7 @@ async function processFollowups() {
         intent: "FOLLOWUP_2",
         msg_type: "system_followup",
         user_text: "[AUTO_FOLLOWUP_2]",
-        reply_text: replyText,
+        reply_text: enforcePronouns(replyText),
         sent,
       });
       if (sent) sent30m++;
@@ -611,12 +629,13 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, duplicate: true });
   }
 
+  const isFirstMessage = history.length === 0;
   const intent = detectIntent(text, hasMedia, history);
   let replyText = "";
 
   if (intent === "MEDIA_RECEIPT") {
     replyText =
-      "Dạ em đã nhận ảnh VinClub/tệp đính kèm. Bác nhắn giúp em số lượng VPoint cụ thể để em báo giá chuẩn ngay nhé!";
+      "Dạ em đã nhận ảnh VinClub/tệp đính kèm. Anh/chị nhắn giúp em số lượng VPoint cụ thể để em báo giá chuẩn ngay nhé!";
   } else if (intent === "VPOINT_PRICE") {
     const amount = extractVPointAmount(text);
     const deterministicReply = buildDeterministicVPointReply(text, history);
@@ -627,9 +646,9 @@ export default async function handler(req, res) {
       const rateLabel = amount >= 10000 ? "92%" : "90%";
       try {
         const prompt =
-          `Bạn là trợ lý Zalo của Hải. Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau. ` +
-          `Luôn gọi khách hàng là "bác" hoặc "anh/chị", TUYỆT ĐỐI không gọi khách là "bạn". ` +
-          `KHÔNG liệt kê bảng giá tổng. Bắt buộc giữ nguyên số lượng và phần trăm, không thêm số nào khác:\n` +
+          `Bạn là trợ lý Zalo của A Hải. Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau. ` +
+          `${PRONOUN_RULE} KHÔNG liệt kê bảng giá tổng. ` +
+          `Bắt buộc giữ nguyên số lượng và phần trăm, không thêm số nào khác:\n` +
           `${deterministicReply}\n` +
           `Tin nhắn khách: "${text}"`;
         const geminiText = await callGemini(prompt);
@@ -649,17 +668,23 @@ export default async function handler(req, res) {
 
     try {
       const prompt =
-        `Bạn là trợ lý VPoint của Hải. Trả lời ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt. ` +
-        `Luôn gọi khách hàng là "bác" hoặc "anh/chị", TUYỆT ĐỐI không gọi khách là "bạn".\n` +
+        `Bạn là trợ lý VPoint của A Hải. Trả lời ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt. ` +
+        `${PRONOUN_RULE} ` +
+        (isFirstMessage
+          ? `Đây là tin nhắn đầu tiên, hãy mở đầu bằng đúng câu: "${GREETING}"\n`
+          : "") +
         (recentContext ? `Ngữ cảnh gần đây:\n${recentContext}\n` : "") +
         `Tin nhắn hiện tại của khách: "${text}"`;
       replyText =
-        (await callGemini(prompt)) || "Dạ em đã nhận tin nhắn, Hải sẽ phản hồi lại bác ngay nhé.";
+        (await callGemini(prompt)) ||
+        "Dạ em đã nhận tin nhắn, A Hải sẽ phản hồi anh/chị ngay nhé.";
     } catch {
       replyText =
-        "Dạ em đã nhận tin nhắn, hệ thống đang tạm gián đoạn nên Hải sẽ phản hồi lại bác ngay.";
+        "Dạ em đã nhận tin nhắn, hệ thống đang tạm gián đoạn nên A Hải sẽ phản hồi anh/chị ngay.";
     }
   }
+
+  replyText = enforcePronouns(replyText);
 
   let sent = false;
   try {
