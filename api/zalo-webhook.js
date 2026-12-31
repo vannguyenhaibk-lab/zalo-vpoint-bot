@@ -1,203 +1,77 @@
-// api/zalo-webhook.js
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
-const DEFAULT_ZALO_API_BASE = "https://bot-api.zaloplatforms.com";
+const ZALO_BOT_API_BASE = "https://bot-api.zaloplatforms.com";
 
-function getHeader(req, name) {
-  const target = name.toLowerCase();
-  if (req.headers && typeof req.headers.get === "function") {
-    return req.headers.get(target) || "";
-  }
-  const headers = req.headers || {};
-  return headers[target] || headers[name] || "";
-}
-
-function parseJsonBody(req) {
-  if (!req.body) return {};
-  if (typeof req.body === "string") {
-    try {
-      return JSON.parse(req.body);
-    } catch {
-      return {};
-    }
-  }
-  return req.body;
-}
-
-function extractZaloMessage(payload) {
-  const data = payload?.data && typeof payload.data === "object" ? payload.data : payload;
-  const messageObj = data?.message || payload?.message || {};
-  const senderObj = data?.sender || payload?.sender || messageObj?.from || {};
-
-  const text =
-    messageObj?.text ??
-    messageObj?.msg ??
-    messageObj?.caption ??
-    data?.text ??
-    payload?.text ??
-    "";
-
-  const chatId =
-    messageObj?.chat?.id ??
-    senderObj?.id ??
-    data?.chat_id ??
-    data?.user_id ??
-    payload?.chat_id ??
-    payload?.user_id ??
-    "";
-
-  const messageId =
-    messageObj?.message_id ??
-    messageObj?.id ??
-    data?.message_id ??
-    payload?.event_id ??
-    "";
-
-  const hasMedia = Boolean(
-    messageObj?.photo ||
-      messageObj?.photos ||
-      messageObj?.image ||
-      messageObj?.attachments ||
-      data?.photo ||
-      data?.attachments
-  );
-
-  return {
-    text: String(text || "").trim(),
-    chatId: String(chatId || "").trim(),
-    messageId: String(messageId || "").trim(),
-    hasMedia,
-  };
-}
-
-function detectIntent(text, hasMedia) {
-  if (hasMedia && !text) return "MEDIA_RECEIPT";
-  const t = text.toLowerCase();
-  if (/vpoint|điểm vin|tỷ giá|giá|bảng giá|thu mua/.test(t)) return "VPOINT_PRICE";
-  if (/vinschool|học phí|đóng học|biên lai/.test(t)) return "VINSCHOOL";
-  if (/vinfast|voucher xe|mua xe|vf\s*\d/.test(t)) return "VINFAST";
-  if (/vinmec|gói khám|khám bệnh|thẻ sức khỏe/.test(t)) return "VINMEC";
-  if (/uy tín|an toàn|cách giao dịch|quy trình|chuyển khoản/.test(t)) return "TRUST_PROCESS";
-  if (/chốt|bán|mua|cần gấp|0\d{8,10}/.test(t)) return "LEAD";
-  return "GENERAL";
-}
-
-function buildPromptByIntent(intent, text) {
-  const baseRole =
-    "Bạn là trợ lý Zalo của Hải (chuyên thu mua/bán VPoint, voucher VinFast, voucher Vinmec và hỗ trợ đóng học phí Vinschool toàn quốc). Trả lời ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt (tối đa 4-5 dòng). Không tự bịa giá nếu không có số liệu.";
-
-  const guide = {
-    VPOINT_PRICE:
-      "Khách hỏi giá VPoint. Báo ngắn gọn quy trình và xin số lượng VPoint cần mua/bán để Hải báo giá tốt nhất.",
-    VINSCHOOL:
-      "Khách hỏi hỗ trợ đóng học phí Vinschool. Hướng dẫn gửi mã học sinh/hóa đơn hoặc số tiền cần đóng để tính chiết khấu toàn quốc.",
-    VINFAST:
-      "Khách hỏi voucher VinFast. Hỏi mệnh giá, hạn dùng và dòng xe áp dụng để báo giá nhanh.",
-    VINMEC:
-      "Khách hỏi voucher Vinmec. Hỏi loại gói/mệnh giá và hạn dùng để kiểm tra.",
-    TRUST_PROCESS:
-      "Khách hỏi quy trình/uy tín. Trấn an lịch sự, nêu quy trình rõ ràng, hỗ trợ toàn quốc.",
-    LEAD:
-      "Khách có ý định chốt đơn hoặc để lại thông tin. Xác nhận đã ghi nhận và báo Hải phản hồi trực tiếp ngay.",
-    GENERAL:
-      "Trả lời hữu ích và gợi ý ngắn 4 dịch vụ chính: VPoint, đóng học Vinschool, voucher VinFast, voucher Vinmec.",
-  };
-
-  return `${baseRole}\n${guide[intent] || guide.GENERAL}\nTin nhắn khách: "${text}"`;
-}
-
-async function callGemini(promptText) {
-  const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
-  if (!apiKey) {
-    throw new Error("Missing GEMINI_API_KEY");
-  }
-
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    GEMINI_MODEL
-  )}:generateContent`;
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
-    },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: promptText }] }],
-      generationConfig: { temperature: 0.4, maxOutputTokens: 600 },
-    }),
-  });
-
-  const rawText = await response.text();
-  if (!response.ok) {
-    console.error("[Gemini] HTTP error:", response.status, rawText.slice(0, 400));
-    throw new Error(`Gemini HTTP ${response.status}`);
-  }
-
-  let data = null;
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    data = null;
-  }
-
-  return (
-    data?.candidates?.[0]?.content?.parts
-      ?.map((p) => p?.text || "")
-      .join("")
-      .trim() || ""
-  );
+function getEnv(name) {
+  return process.env[name] || "";
 }
 
 function getSupabaseConfig() {
-  const url = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
-  const key = (
-    process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    ""
-  ).trim();
-  return { url, key };
+  return {
+    url: getEnv("SUPABASE_URL").replace(/\/+$/, ""),
+    key: getEnv("SUPABASE_SERVICE_ROLE_KEY") || getEnv("SUPABASE_ANON_KEY"),
+  };
 }
 
-async function fetchBangGiaFallback() {
-  const { url: supabaseUrl, key: supabaseKey } = getSupabaseConfig();
-  if (!supabaseUrl || !supabaseKey) return "";
+function extractIncomingPayload(body) {
+  const data = body?.data || body?.message || body || {};
+  const sender = data.from || data.sender || body?.sender || {};
+  const chat = data.chat || body?.chat || {};
 
-  try {
-    const res = await fetch(`${supabaseUrl}/rest/v1/bang_gia?select=*`, {
-      headers: {
-        apikey: supabaseKey,
-        Authorization: `Bearer ${supabaseKey}`,
-      },
-    });
-    if (!res.ok) {
-      console.error("[Supabase] bang_gia HTTP:", res.status);
-      return "";
-    }
-    const rows = await res.json();
-    if (!Array.isArray(rows) || rows.length === 0) return "";
-    return rows
-      .map((r) => `- ${r.ten || r.loai || "VPoint"}: ${r.gia ?? r.don_gia ?? ""}`)
-      .join("\n");
-  } catch (e) {
-    console.error("[Supabase] bang_gia fetch failed:", e?.message || e);
-    return "";
-  }
+  const chatId = String(
+    chat.id ||
+      data.chat_id ||
+      sender.id ||
+      body?.chat_id ||
+      body?.sender_id ||
+      ""
+  ).trim();
+
+  const messageId = String(
+    data.message_id ||
+      data.id ||
+      body?.message_id ||
+      body?.event_id ||
+      ""
+  ).trim();
+
+  const msgType = String(
+    data.msg_type || data.type || body?.event_name || "text"
+  ).toLowerCase();
+
+  const text = String(
+    data.text ||
+      data.message ||
+      data.caption ||
+      body?.text ||
+      ""
+  ).trim();
+
+  const attachments = Array.isArray(data.attachments)
+    ? data.attachments
+    : Array.isArray(body?.attachments)
+      ? body.attachments
+      : [];
+
+  const hasMedia =
+    attachments.length > 0 ||
+    /photo|image|sticker|file|media|audio|video/.test(msgType);
+
+  return { chatId, messageId, msgType, text, hasMedia };
 }
 
 async function isDuplicateMessage(messageId) {
   if (!messageId) return false;
-  const { url: supabaseUrl, key: supabaseKey } = getSupabaseConfig();
-  if (!supabaseUrl || !supabaseKey) return false;
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return false;
 
   try {
     const res = await fetch(
-      `${supabaseUrl}/rest/v1/zalo_messages?message_id=eq.${encodeURIComponent(
+      `${url}/rest/v1/zalo_messages?message_id=eq.${encodeURIComponent(
         messageId
       )}&select=id&limit=1`,
       {
         headers: {
-          apikey: supabaseKey,
-          Authorization: `Bearer ${supabaseKey}`,
+          apikey: key,
+          Authorization: `Bearer ${key}`,
         },
       }
     );
@@ -209,120 +83,261 @@ async function isDuplicateMessage(messageId) {
   }
 }
 
-async function saveMessageLog(record) {
-  const { url: supabaseUrl, key: supabaseKey } = getSupabaseConfig();
-  if (!supabaseUrl || !supabaseKey) return;
+async function fetchRecentChatHistory(chatId, limit = 6) {
+  if (!chatId) return [];
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return [];
 
   try {
-    const res = await fetch(`${supabaseUrl}/rest/v1/zalo_messages`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        apikey: supabaseKey,
-        Authorization: `Bearer ${supabaseKey}`,
-        Prefer: "return=minimal",
-      },
-      body: JSON.stringify(record),
-    });
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      console.error("[Supabase] insert zalo_messages HTTP:", res.status, errBody.slice(0, 200));
-    }
-  } catch (e) {
-    console.error("[Supabase] insert zalo_messages failed:", e?.message || e);
+    const res = await fetch(
+      `${url}/rest/v1/zalo_messages?chat_id=eq.${encodeURIComponent(
+        chatId
+      )}&select=intent,user_text,reply_text,created_at&order=created_at.desc&limit=${limit}`,
+      {
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+        },
+      }
+    );
+    if (!res.ok) return [];
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows.reverse() : [];
+  } catch {
+    return [];
   }
 }
 
-async function sendZaloMessage(chatId, text) {
-  const botToken = (process.env.ZALO_TOKEN || "").trim();
-  const apiBase = (process.env.ZALO_BOT_API_BASE || DEFAULT_ZALO_API_BASE)
-    .trim()
-    .replace(/\/+$/, "");
-
-  if (!botToken || !chatId || !text) {
-    console.warn("[Zalo] Skip send:", {
-      hasToken: Boolean(botToken),
-      hasChatId: Boolean(chatId),
-      hasText: Boolean(text),
-    });
-    return false;
-  }
-
-  const url = `${apiBase}/bot${encodeURIComponent(botToken)}/sendMessage`;
+async function fetchBangGiaFallback() {
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return "";
 
   try {
-    const res = await fetch(url, {
+    const res = await fetch(
+      `${url}/rest/v1/bang_gia?select=hang_muc,chi_tiet&order=id.asc`,
+      {
+        headers: {
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+        },
+      }
+    );
+    if (!res.ok) return "";
+    const rows = await res.json();
+    if (!Array.isArray(rows) || rows.length === 0) return "";
+    return rows
+      .map((r) => `- ${r.hang_muc || r.ten || r.loai || "Mục"}: ${r.chi_tiet ?? r.gia ?? r.don_gia ?? ""}`)
+      .join("\n");
+  } catch {
+    return "";
+  }
+}
+
+function findPreviousPriceQuote(history) {
+  if (!Array.isArray(history) || history.length === 0) return null;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const row = history[i];
+    if (
+      row?.intent === "VPOINT_PRICE" &&
+      row?.reply_text &&
+      /(90%|92%|93%|kiểm tra lại|báo giá)/i.test(row.reply_text)
+    ) {
+      return row.reply_text;
+    }
+  }
+  return null;
+}
+
+function extractVPointAmount(text) {
+  const t = String(text || "").toLowerCase().replace(/,/g, ".");
+  const kMatch = t.match(/(\d+(?:\.\d+)?)\s*(k|nghìn|ngàn)\b/);
+  if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
+
+  const numMatch = t.match(/\b(\d{3,7})\b/);
+  if (numMatch) {
+    const val = parseInt(numMatch[1], 10);
+    return val >= 1000 ? val : null;
+  }
+  return null;
+}
+
+function detectIntentWithHistory(text, hasMedia, history) {
+  if (hasMedia && !text) return "MEDIA_RECEIPT";
+  const t = String(text || "").toLowerCase();
+
+  if (/vpoint|điểm vin|tỷ giá|bảng giá|thu mua|vinclub/.test(t)) return "VPOINT_PRICE";
+  if (/vinschool|học phí|đóng học|biên lai/.test(t)) return "VINSCHOOL";
+  if (/vinfast|voucher xe|mua xe|vf\s*\d/.test(t)) return "VINFAST";
+  if (/vinmec|gói khám|khám bệnh|thẻ sức khỏe/.test(t)) return "VINMEC";
+  if (/uy tín|an toàn|cách giao dịch|quy trình|chuyển khoản/.test(t)) return "TRUST_PROCESS";
+  if (/chốt|bán|mua|cần gấp|0\d{8,10}/.test(t)) return "LEAD";
+
+  const lastRow = history?.[history.length - 1];
+  const lastWasAskVPoint =
+    lastRow?.intent === "VPOINT_PRICE" &&
+    /bao nhiêu vpoint|vinclub/i.test(lastRow?.reply_text || "");
+
+  if (lastWasAskVPoint && extractVPointAmount(t) !== null) {
+    return "VPOINT_PRICE";
+  }
+
+  return "GENERAL";
+}
+
+function buildDeterministicVPointReply(text, history, bangGiaDb) {
+  const amount = extractVPointAmount(text);
+  const previousQuote = findPreviousPriceQuote(history);
+
+  if (!amount) {
+    return (
+      "Dạ bạn đang có bao nhiêu VPoint ạ? Nếu được bạn chụp giúp mình ảnh màn hình VinClub để dễ đối chiếu nhé." +
+      (bangGiaDb ? `\nBảng giá tham khảo hiện tại:\n${bangGiaDb}` : "\n(Từ 10k trở lên giá 92%, dưới 10k giá 90%.)")
+    );
+  }
+
+  if (amount > 100000) {
+    return `Dạ với số lượng ${amount.toLocaleString("vi-VN")} VPoint (trên 100k), để em kiểm tra lại rồi em báo ngay cho anh/chị ạ.`;
+  }
+
+  const rateLabel = amount >= 10000 ? "92%" : "90%";
+  const currentQuoteLine = `Với ${amount.toLocaleString("vi-VN")} VPoint, mức giá hiện tại là ${rateLabel} ạ.`;
+
+  if (previousQuote) {
+    const compactOld = previousQuote.replace(/\s+/g, " ").trim().slice(0, 220);
+    return (
+      `Dạ giá vẫn chưa thay đổi gì ạ. Báo giá cũ của anh/chị trước đó: "${compactOld}".\n` +
+      `${currentQuoteLine} Anh/chị gửi thêm ảnh VinClub (nếu có) để chốt giao dịch nhé.`
+    );
+  }
+
+  return `${currentQuoteLine} Anh/chị chụp giúp mình ảnh VinClub để xác nhận thêm nhé.`;
+}
+
+function buildPromptByIntent(intent, text) {
+  const base =
+    "Bạn là trợ lý Zalo của Hải. Trả lời ngắn gọn, lịch sự, rõ ràng bằng tiếng Việt, không bịa số liệu.";
+  switch (intent) {
+    case "VINSCHOOL":
+      return `${base} Khách hỏi về đóng học phí Vinschool: "${text}". Hỏi mã học sinh/hóa đơn hoặc số tiền cần đóng.`;
+    case "VINFAST":
+      return `${base} Khách hỏi về voucher VinFast: "${text}". Hỏi mệnh giá, hạn dùng và dòng xe.`;
+    case "VINMEC":
+      return `${base} Khách hỏi về voucher Vinmec: "${text}". Hỏi loại gói/mệnh giá và hạn dùng.`;
+    case "TRUST_PROCESS":
+      return `${base} Khách hỏi về uy tín/quy trình giao dịch: "${text}". Giải thích ngắn gọn, minh bạch.`;
+    case "LEAD":
+      return `${base} Khách có nhu cầu chốt giao dịch: "${text}". Xác nhận đã ghi nhận và hỏi thông tin liên hệ/số lượng.`;
+    default:
+      return `${base} Khách nhắn: "${text}". Giới thiệu ngắn 4 mảng hỗ trợ (VPoint, Vinschool, VinFast, Vinmec) và hỏi khách cần mục nào.`;
+  }
+}
+
+async function callGemini(prompt) {
+  const apiKey = getEnv("GEMINI_API_KEY");
+  const model = getEnv("GEMINI_MODEL") || "gemini-2.5-flash";
+  if (!apiKey) throw new Error("Missing GEMINI_API_KEY");
+
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+    {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text }),
-    });
-
-    if (!res.ok) {
-      const errBody = await res.text().catch(() => "");
-      console.error("[Zalo] sendMessage HTTP:", res.status, errBody.slice(0, 400));
-      return false;
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+      }),
     }
-    return true;
-  } catch (e) {
-    console.error(
-      "[Zalo] sendMessage network error:",
-      apiBase,
-      e?.cause?.code || e?.message || e
-    );
-    return false;
+  );
+
+  if (!res.ok) {
+    throw new Error(`Gemini HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  return (
+    data?.candidates?.[0]?.content?.parts
+      ?.map((p) => p.text || "")
+      .join("")
+      .trim() || ""
+  );
+}
+
+async function sendZaloMessage(chatId, text) {
+  const token = getEnv("ZALO_BOT_TOKEN");
+  if (!token || !chatId || !text) return false;
+
+  const res = await fetch(`${ZALO_BOT_API_BASE}/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+    }),
+  });
+  return res.ok;
+}
+
+async function saveMessageLog(payload) {
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return;
+
+  try {
+    await fetch(`${url}/rest/v1/zalo_messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        Prefer: "return=minimal",
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    // Bỏ qua lỗi ghi log để không chặn phản hồi webhook
   }
 }
 
 export default async function handler(req, res) {
-  if (req.method === "GET") {
-    return res.status(200).json({ ok: true, service: "zalo-webhook" });
-  }
-
   if (req.method !== "POST") {
-    return res.status(405).json({ ok: false, error: "Method not allowed" });
+    return res.status(200).json({ ok: true, service: "zalo-vpoint-bot" });
   }
 
-  const expectedSecret = (process.env.ZALO_WEBHOOK_SECRET || "").trim();
-  const receivedSecret = (
-    getHeader(req, "x-bot-api-secret-token") ||
-    getHeader(req, "x-zalo-webhook-secret") ||
-    ""
-  ).trim();
+  const body = req.body || {};
+  const { chatId, messageId, msgType, text, hasMedia } = extractIncomingPayload(body);
 
-  if (expectedSecret && receivedSecret !== expectedSecret) {
-    console.warn("[Webhook] Secret mismatch");
-    return res.status(401).json({ ok: false, error: "Unauthorized" });
-  }
-
-  const payload = parseJsonBody(req);
-  const { text, chatId, messageId, hasMedia } = extractZaloMessage(payload);
-
-  if (!text && !hasMedia) {
-    console.log("[Webhook] Ignored payload without text/media, keys:", Object.keys(payload || {}));
-    return res.status(200).json({ ok: true, ignored: true });
+  if (!chatId) {
+    return res.status(200).json({ ok: true, skipped: "missing_chat_id" });
   }
 
   if (await isDuplicateMessage(messageId)) {
-    console.log("[Webhook] Duplicate message skipped:", messageId);
     return res.status(200).json({ ok: true, duplicate: true });
   }
 
-  const intent = detectIntent(text, hasMedia);
+  const history = await fetchRecentChatHistory(chatId, 6);
+  const intent = detectIntentWithHistory(text, hasMedia, history);
   let replyText = "";
 
   if (intent === "MEDIA_RECEIPT") {
     replyText =
-      "Mình đã nhận ảnh/tệp đính kèm. Hải sẽ kiểm tra hóa đơn/voucher và phản hồi lại ngay nhé!";
+      "Mình đã nhận ảnh VinClub/tệp đính kèm. Bạn nhắn giúp mình số lượng VPoint cụ thể để mình báo giá chuẩn ngay nhé!";
+  } else if (intent === "VPOINT_PRICE") {
+    const bangGia = await fetchBangGiaFallback();
+    const deterministicReply = buildDeterministicVPointReply(text, history, bangGia);
+    try {
+      const prompt =
+        `Bạn là trợ lý Zalo của Hải. Hãy diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau (không tự ý đổi phần trăm giá hay số lượng):\n` +
+        `${deterministicReply}\n` +
+        `Tin nhắn khách: "${text}"`;
+      const aiText = await callGemini(prompt);
+      replyText = aiText || deterministicReply;
+    } catch {
+      replyText = deterministicReply;
+    }
   } else {
     try {
       replyText = await callGemini(buildPromptByIntent(intent, text));
     } catch {
-      if (intent === "VPOINT_PRICE") {
-        const bangGia = await fetchBangGiaFallback();
-        replyText = bangGia
-          ? `Bảng giá VPoint hiện tại:\n${bangGia}\n\nBạn cần mua/bán số lượng bao nhiêu để chốt giá tốt nhé?`
-          : "Hệ thống đang cập nhật bảng giá VPoint. Bạn nhắn số lượng cần mua/bán để Hải báo giá ngay nhé.";
-      } else if (intent === "VINSCHOOL") {
+      if (intent === "VINSCHOOL") {
         replyText =
           "Hải hỗ trợ đóng học phí Vinschool toàn quốc. Bạn gửi mã học sinh/hóa đơn hoặc số tiền cần đóng để báo chiết khấu nhé.";
       } else if (intent === "VINFAST") {
@@ -340,19 +355,14 @@ export default async function handler(req, res) {
     }
   }
 
-  let sent = false;
-  try {
-    sent = await sendZaloMessage(chatId, replyText);
-  } catch (e) {
-    console.error("[Zalo] unexpected send error:", e?.message || e);
-  }
+  const sent = await sendZaloMessage(chatId, replyText);
 
   await saveMessageLog({
     message_id: messageId || null,
-    chat_id: chatId || "unknown",
+    chat_id: chatId,
     intent,
-    msg_type: hasMedia && !text ? "media" : "text",
-    user_text: text || "[media]",
+    msg_type: msgType,
+    user_text: text || (hasMedia ? "[MEDIA]" : ""),
     reply_text: replyText,
     sent,
   });
