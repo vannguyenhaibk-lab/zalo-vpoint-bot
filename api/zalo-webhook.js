@@ -539,38 +539,46 @@ function sellQuoteIntent(s) {
 
 // ---------- Ghi chú gửi anh Hải ----------
 
+function formatPriceLine(s) {
+  if (s.quantity == null) return "chưa rõ";
+  if (s.side === "buy") {
+    return s.quantity > LARGE_AMOUNT ? "trên 100k, anh Hải báo giá riêng" : `${BUY_RATE_PCT}%`;
+  }
+  return s.quantity > LARGE_AMOUNT ? "trên 100k, anh Hải báo giá riêng" : `${sellRate(s.quantity)}%`;
+}
+
+function formatShortCustomer(s) {
+  const name = String(s?.collected?.display_name || "").trim();
+  return name || String(s?.chat_id || "chưa rõ");
+}
+
 function contactNote(chatId, s, c) {
-  const lines = [];
-  if (c.phone) lines.push(`• Số điện thoại: ${c.phone}`);
-  if (c.bankName) lines.push(`• Ngân hàng: ${c.bankName}`);
-  if (c.account) lines.push(`• Số tài khoản: ${c.account}`);
+  const col = s?.collected || {};
   return [
     "[Khách gửi thông tin]",
-    `• Khách: ${customerLabel(s)}`,
-    `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : "chưa rõ"}`,
-    ...lines,
+    `• Khách: ${formatShortCustomer(s)}`,
+    `• Số điện thoại: ${c.phone || col.phone || ""}`,
+    `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : ""}`,
+    `• Giá: ${formatPriceLine(s)}`,
+    `• Ngân hàng: ${c.bankName || col.bank_name || ""}`,
+    `• Số tài khoản: ${c.account || col.account || ""}`,
+    "",
     "Anh Hải lưu ý để chuẩn bị giao dịch.",
   ].join("\n");
 }
 
 function settlementReport(s) {
-  const c = s.collected;
-  const qty = s.quantity;
-  const big = qty > LARGE_AMOUNT;
-  const rate = big ? null : sellRate(qty);
-  const payout = rate ? Math.round(((qty * rate) / 100) * VPOINT_UNIT_VND) : null;
+  const col = s?.collected || {};
   return [
-    "[Báo cáo giao dịch BÁN VPoint]",
-    `• Khách: ${customerLabel(s)}`,
-    `• Số điện thoại: ${c.phone || "chưa có"}`,
-    `• Ngân hàng: ${c.bank_name || "chưa có"}`,
-    `• Số tài khoản: ${c.account || "chưa có"}`,
-    `• Số VPoint: ${fmt(qty)}`,
-    `• Giá bán: ${rate ? `${rate}%` : "trên 100k, anh Hải báo giá riêng"}`,
-    `• Mức khách mong muốn: ${c.price_wanted ? `${c.price_wanted}%` : "không nêu"}`,
-    `• Số tiền dự kiến chuyển: ${payout !== null ? `${fmt(payout)}đ` : "anh Hải báo giá"}`,
+    "[Khách gửi thông tin]",
+    `• Khách: ${formatShortCustomer(s)}`,
+    `• Số điện thoại: ${col.phone || ""}`,
+    `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : ""}`,
+    `• Giá: ${formatPriceLine(s)}`,
+    `• Ngân hàng: ${col.bank_name || ""}`,
+    `• Số tài khoản: ${col.account || ""}`,
     "",
-    "Anh Hải kiểm tra và tiến hành chuyển tiền cho khách.",
+    "Anh Hải lưu ý để chuẩn bị giao dịch.",
   ].join("\n");
 }
 
@@ -1255,11 +1263,23 @@ async function buildReply(r, { text, history, isFirst }) {
     case "VPOINT_SELL_PAYMENT":
       return paymentAsk(s);
 
-    case "VPOINT_BANK_INFO":
+    case "VPOINT_BANK_INFO": {
+      const col = s?.collected || {};
+      const summaryLines = [
+        "[Thông tin giao dịch]",
+        `• Khách: ${formatShortCustomer(s)}`,
+        `• Số điện thoại: ${col.phone || ""}`,
+        `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : ""}`,
+        `• Giá: ${formatPriceLine(s)}`,
+        `• Ngân hàng: ${col.bank_name || ""}`,
+        `• Số tài khoản: ${col.account || ""}`,
+      ].join("\n");
       return (
-        "Dạ em đã ghi nhận đầy đủ thông tin của anh/chị và chuyển cho A Hải ạ. " +
-        `A Hải sẽ liên hệ anh/chị sớm nhất. Anh/chị cũng có thể liên hệ trực tiếp ${ADMIN_LINE} nhé ạ.`
+        `Dạ em đã ghi nhận đầy đủ thông tin của anh/chị và chuyển cho anh Hải ạ:\n\n` +
+        `${summaryLines}\n\n` +
+        `Anh/chị kiểm tra lại giúp em nhé ạ. Anh Hải sẽ liên hệ anh/chị sớm nhất, hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`
       );
+    }
 
     case "VPOINT_DONE_REPEAT":
       return "Dạ em đã có đủ thông tin của anh/chị, A Hải sẽ liên hệ anh/chị sớm nhất ạ. Anh/chị cần thêm gì cứ nhắn em nhé.";
@@ -1339,6 +1359,7 @@ const SKIP_POLISH_INTENTS = new Set([
   "ADMIN_HANDLING",
   "MEDIA_RECEIPT",
   "VPOINT_TRANSFER",
+  "VPOINT_BANK_INFO",
 ]);
 
 function extractPctTokens(s) {
