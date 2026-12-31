@@ -3,6 +3,7 @@ import {
   GREETING,
   TIMEOUT,
   enforcePronouns,
+  ensureConversation,
   fetchWithTimeout,
   getHeader,
   getSupabaseConfig,
@@ -329,6 +330,7 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
   replyText = enforcePronouns(replyText);
   const sent = await sendZaloMessage(chatId, replyText);
 
+  await ensureConversation(chatId);
   await saveMessageLog({
     message_id: messageId || null,
     chat_id: chatId,
