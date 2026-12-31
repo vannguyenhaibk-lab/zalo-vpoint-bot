@@ -31,6 +31,7 @@ function extractZaloMessage(payload) {
   const text =
     messageObj?.text ??
     messageObj?.msg ??
+    messageObj?.caption ??
     data?.text ??
     payload?.text ??
     "";
@@ -44,10 +45,64 @@ function extractZaloMessage(payload) {
     payload?.user_id ??
     "";
 
+  const messageId =
+    messageObj?.message_id ??
+    messageObj?.id ??
+    data?.message_id ??
+    payload?.event_id ??
+    "";
+
+  const hasMedia = Boolean(
+    messageObj?.photo ||
+      messageObj?.photos ||
+      messageObj?.image ||
+      messageObj?.attachments ||
+      data?.photo ||
+      data?.attachments
+  );
+
   return {
     text: String(text || "").trim(),
     chatId: String(chatId || "").trim(),
+    messageId: String(messageId || "").trim(),
+    hasMedia,
   };
+}
+
+function detectIntent(text, hasMedia) {
+  if (hasMedia && !text) return "MEDIA_RECEIPT";
+  const t = text.toLowerCase();
+  if (/vpoint|điểm vin|tỷ giá|giá|bảng giá|thu mua/.test(t)) return "VPOINT_PRICE";
+  if (/vinschool|học phí|đóng học|biên lai/.test(t)) return "VINSCHOOL";
+  if (/vinfast|voucher xe|mua xe|vf\s*\d/.test(t)) return "VINFAST";
+  if (/vinmec|gói khám|khám bệnh|thẻ sức khỏe/.test(t)) return "VINMEC";
+  if (/uy tín|an toàn|cách giao dịch|quy trình|chuyển khoản/.test(t)) return "TRUST_PROCESS";
+  if (/chốt|bán|mua|cần gấp|0\d{8,10}/.test(t)) return "LEAD";
+  return "GENERAL";
+}
+
+function buildPromptByIntent(intent, text) {
+  const baseRole =
+    "Bạn là trợ lý Zalo của Hải (chuyên thu mua/bán VPoint, voucher VinFast, voucher Vinmec và hỗ trợ đóng học phí Vinschool toàn quốc). Trả lời ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt (tối đa 4-5 dòng). Không tự bịa giá nếu không có số liệu.";
+
+  const guide = {
+    VPOINT_PRICE:
+      "Khách hỏi giá VPoint. Báo ngắn gọn quy trình và xin số lượng VPoint cần mua/bán để Hải báo giá tốt nhất.",
+    VINSCHOOL:
+      "Khách hỏi hỗ trợ đóng học phí Vinschool. Hướng dẫn gửi mã học sinh/hóa đơn hoặc số tiền cần đóng để tính chiết khấu toàn quốc.",
+    VINFAST:
+      "Khách hỏi voucher VinFast. Hỏi mệnh giá, hạn dùng và dòng xe áp dụng để báo giá nhanh.",
+    VINMEC:
+      "Khách hỏi voucher Vinmec. Hỏi loại gói/mệnh giá và hạn dùng để kiểm tra.",
+    TRUST_PROCESS:
+      "Khách hỏi quy trình/uy tín. Trấn an lịch sự, nêu quy trình rõ ràng, hỗ trợ toàn quốc.",
+    LEAD:
+      "Khách có ý định chốt đơn hoặc để lại thông tin. Xác nhận đã ghi nhận và báo Hải phản hồi trực tiếp ngay.",
+    GENERAL:
+      "Trả lời hữu ích và gợi ý ngắn 4 dịch vụ chính: VPoint, đóng học Vinschool, voucher VinFast, voucher Vinmec.",
+  };
+
+  return `${baseRole}\n${guide[intent] || guide.GENERAL}\nTin nhắn khách: "${text}"`;
 }
 
 async function callGemini(promptText) {
@@ -93,14 +148,18 @@ async function callGemini(promptText) {
   );
 }
 
-async function fetchBangGiaFallback() {
-  const supabaseUrl = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
-  const supabaseKey = (
+function getSupabaseConfig() {
+  const url = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const key = (
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
     ""
   ).trim();
+  return { url, key };
+}
 
+async function fetchBangGiaFallback() {
+  const { url: supabaseUrl, key: supabaseKey } = getSupabaseConfig();
   if (!supabaseUrl || !supabaseKey) return "";
 
   try {
@@ -122,6 +181,55 @@ async function fetchBangGiaFallback() {
   } catch (e) {
     console.error("[Supabase] bang_gia fetch failed:", e?.message || e);
     return "";
+  }
+}
+
+async function isDuplicateMessage(messageId) {
+  if (!messageId) return false;
+  const { url: supabaseUrl, key: supabaseKey } = getSupabaseConfig();
+  if (!supabaseUrl || !supabaseKey) return false;
+
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/rest/v1/zalo_messages?message_id=eq.${encodeURIComponent(
+        messageId
+      )}&select=id&limit=1`,
+      {
+        headers: {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`,
+        },
+      }
+    );
+    if (!res.ok) return false;
+    const rows = await res.json();
+    return Array.isArray(rows) && rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function saveMessageLog(record) {
+  const { url: supabaseUrl, key: supabaseKey } = getSupabaseConfig();
+  if (!supabaseUrl || !supabaseKey) return;
+
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/zalo_messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`,
+        Prefer: "return=minimal",
+      },
+      body: JSON.stringify(record),
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      console.error("[Supabase] insert zalo_messages HTTP:", res.status, errBody.slice(0, 200));
+    }
+  } catch (e) {
+    console.error("[Supabase] insert zalo_messages failed:", e?.message || e);
   }
 }
 
@@ -187,30 +295,48 @@ export default async function handler(req, res) {
   }
 
   const payload = parseJsonBody(req);
-  const { text, chatId } = extractZaloMessage(payload);
+  const { text, chatId, messageId, hasMedia } = extractZaloMessage(payload);
 
-  if (!text) {
-    console.log("[Webhook] Ignored payload without text, keys:", Object.keys(payload || {}));
+  if (!text && !hasMedia) {
+    console.log("[Webhook] Ignored payload without text/media, keys:", Object.keys(payload || {}));
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  const isPriceQuery = /vpoint|giá|bảng giá/i.test(text);
+  if (await isDuplicateMessage(messageId)) {
+    console.log("[Webhook] Duplicate message skipped:", messageId);
+    return res.status(200).json({ ok: true, duplicate: true });
+  }
+
+  const intent = detectIntent(text, hasMedia);
   let replyText = "";
 
-  try {
-    const prompt = isPriceQuery
-      ? `Khách hỏi trên Zalo: "${text}". Trả lời ngắn gọn, lịch sự bằng tiếng Việt về bảng giá VPoint (nếu thiếu số liệu cụ thể thì báo đang cập nhật).`
-      : `Bạn là trợ lý VPoint của Hải. Trả lời ngắn gọn, tự nhiên bằng tiếng Việt cho tin nhắn: "${text}"`;
-
-    replyText = await callGemini(prompt);
-  } catch {
-    if (isPriceQuery) {
-      const bangGia = await fetchBangGiaFallback();
-      replyText = bangGia
-        ? `Bảng giá VPoint hiện tại:\n${bangGia}`
-        : "Hệ thống AI đang bận, mình đã ghi nhận yêu cầu báo giá VPoint và sẽ phản hồi sớm.";
-    } else {
-      replyText = "Mình đã nhận tin nhắn, hệ thống đang tạm gián đoạn nên sẽ phản hồi lại ngay.";
+  if (intent === "MEDIA_RECEIPT") {
+    replyText =
+      "Mình đã nhận ảnh/tệp đính kèm. Hải sẽ kiểm tra hóa đơn/voucher và phản hồi lại ngay nhé!";
+  } else {
+    try {
+      replyText = await callGemini(buildPromptByIntent(intent, text));
+    } catch {
+      if (intent === "VPOINT_PRICE") {
+        const bangGia = await fetchBangGiaFallback();
+        replyText = bangGia
+          ? `Bảng giá VPoint hiện tại:\n${bangGia}\n\nBạn cần mua/bán số lượng bao nhiêu để chốt giá tốt nhé?`
+          : "Hệ thống đang cập nhật bảng giá VPoint. Bạn nhắn số lượng cần mua/bán để Hải báo giá ngay nhé.";
+      } else if (intent === "VINSCHOOL") {
+        replyText =
+          "Hải hỗ trợ đóng học phí Vinschool toàn quốc. Bạn gửi mã học sinh/hóa đơn hoặc số tiền cần đóng để báo chiết khấu nhé.";
+      } else if (intent === "VINFAST") {
+        replyText =
+          "Mình nhận thu mua/bán voucher VinFast. Bạn gửi mệnh giá, hạn dùng và dòng xe áp dụng để báo giá sát nhất nhé.";
+      } else if (intent === "VINMEC") {
+        replyText =
+          "Mình nhận thu mua/bán voucher Vinmec. Bạn gửi loại gói/mệnh giá và hạn dùng để kiểm tra nhé.";
+      } else if (intent === "LEAD") {
+        replyText = "Mình đã ghi nhận thông tin của bạn. Hải sẽ liên hệ lại trực tiếp ngay nhé.";
+      } else {
+        replyText =
+          "Chào bạn, Hải hỗ trợ:\n1. Thu mua/bán VPoint\n2. Đóng học phí Vinschool\n3. Voucher VinFast\n4. Voucher Vinmec\nBạn cần mục nào nhắn mình nhé!";
+      }
     }
   }
 
@@ -221,5 +347,15 @@ export default async function handler(req, res) {
     console.error("[Zalo] unexpected send error:", e?.message || e);
   }
 
-  return res.status(200).json({ ok: true, sent });
+  await saveMessageLog({
+    message_id: messageId || null,
+    chat_id: chatId || "unknown",
+    intent,
+    msg_type: hasMedia && !text ? "media" : "text",
+    user_text: text || "[media]",
+    reply_text: replyText,
+    sent,
+  });
+
+  return res.status(200).json({ ok: true, intent, sent });
 }
