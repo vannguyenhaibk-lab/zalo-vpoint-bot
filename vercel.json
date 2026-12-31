@@ -1,8 +1,9 @@
 {
+  "functions": {
+    "api/zalo-webhook.js": { "maxDuration": 30 },
+    "api/zalo-followups.js": { "maxDuration": 60 }
+  },
   "crons": [
-    {
-      "path": "/api/zalo-followups",
-      "schedule": "*/10 * * * *"
-    }
+    { "path": "/api/zalo-followups", "schedule": "0 2 * * *" }
   ]
 }
