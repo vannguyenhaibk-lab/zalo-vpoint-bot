@@ -1,5 +1,5 @@
 // api/zalo-webhook.js
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash").trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash-lite").trim();
 const DEFAULT_ZALO_API_BASE = "https://bot-api.zaloplatforms.com";
 
 function getHeader(req, name) {
@@ -136,30 +136,31 @@ async function fetchRecentChatHistory(chatId, limit = 6) {
   }
 }
 
+// Tìm báo giá VPoint gần nhất do bot gửi trước đó (dựa vào intent và có ký hiệu %).
 function findPreviousPriceQuote(history) {
   if (!Array.isArray(history) || history.length === 0) return null;
   for (let i = history.length - 1; i >= 0; i--) {
     const row = history[i];
-    if (
-      row?.intent === "VPOINT_PRICE" &&
-      row?.reply_text &&
-      /(90%|92%|93%|kiểm tra lại|báo giá)/i.test(row.reply_text)
-    ) {
+    if (row?.intent === "VPOINT_PRICE" && row?.reply_text && /%/.test(row.reply_text)) {
       return row.reply_text;
     }
   }
   return null;
 }
 
+// Tách số lượng VPoint từ tin nhắn. Heuristic: bỏ qua năm (1900-2100) và số quá dài.
 function extractVPointAmount(text) {
   const t = String(text || "").toLowerCase().replace(/,/g, ".");
+
   const kMatch = t.match(/(\d+(?:\.\d+)?)\s*(k|nghìn|ngàn)\b/);
   if (kMatch) return Math.round(parseFloat(kMatch[1]) * 1000);
 
-  const numMatch = t.match(/\b(\d{3,7})\b/);
-  if (numMatch) {
-    const val = parseInt(numMatch[1], 10);
-    return val >= 1000 ? val : null;
+  const numMatches = t.match(/\b\d{3,7}\b/g) || [];
+  for (const raw of numMatches) {
+    const val = parseInt(raw, 10);
+    const isYear = raw.length === 4 && val >= 1900 && val <= 2100;
+    if (isYear) continue;
+    if (val >= 1000) return val;
   }
   return null;
 }
@@ -253,6 +254,14 @@ function buildDeterministicVPointReply(text, history, bangGiaDb) {
   return `${currentQuoteLine} Anh/chị chụp giúp mình ảnh VinClub để xác nhận thêm nhé.`;
 }
 
+// Kiểm tra câu Gemini viết lại có giữ đúng số lượng và phần trăm không.
+function isPriceReplyConsistent(geminiText, amount, rateLabel) {
+  if (!geminiText || !amount) return false;
+  if (!geminiText.includes(rateLabel)) return false;
+  const digitsOnly = geminiText.replace(/\D/g, "");
+  return digitsOnly.includes(String(amount));
+}
+
 async function callGemini(promptText) {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
   if (!apiKey) {
@@ -288,8 +297,15 @@ async function callGemini(promptText) {
     data = null;
   }
 
+  const candidate = data?.candidates?.[0];
+  // Bỏ qua câu bị cắt (ví dụ MAX_TOKENS) để không gửi nội dung dang dở.
+  if (candidate?.finishReason && candidate.finishReason !== "STOP") {
+    console.warn("[Gemini] finishReason:", candidate.finishReason);
+    return "";
+  }
+
   return (
-    data?.candidates?.[0]?.content?.parts
+    candidate?.content?.parts
       ?.map((p) => p?.text || "")
       .join("")
       .trim() || ""
@@ -394,11 +410,16 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, ignored: true });
   }
 
-  if (await isDuplicateMessage(messageId)) {
+  // Chạy song song kiểm tra trùng tin và lấy lịch sử để giảm độ trễ.
+  const [isDuplicate, history] = await Promise.all([
+    isDuplicateMessage(messageId),
+    fetchRecentChatHistory(chatId, 6),
+  ]);
+
+  if (isDuplicate) {
     return res.status(200).json({ ok: true, duplicate: true });
   }
 
-  const history = await fetchRecentChatHistory(chatId, 6);
   const intent = detectIntent(text, hasMedia, history);
   let replyText = "";
 
@@ -408,21 +429,36 @@ export default async function handler(req, res) {
   } else if (intent === "VPOINT_PRICE") {
     const bangGia = await fetchBangGiaFallback();
     const deterministicReply = buildDeterministicVPointReply(text, history, bangGia);
+    const amount = extractVPointAmount(text);
+    const rateLabel = amount && amount >= 10000 ? "92%" : "90%";
+
     try {
       const prompt =
-        `Bạn là trợ lý Zalo của Hải. Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau (không đổi số lượng hay phần trăm):\n` +
+        `Bạn là trợ lý Zalo của Hải. Diễn đạt lại ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt đúng nội dung sau. ` +
+        `Bắt buộc giữ nguyên số lượng và phần trăm, không thêm số nào khác:\n` +
         `${deterministicReply}\n` +
         `Tin nhắn khách: "${text}"`;
-      replyText = (await callGemini(prompt)) || deterministicReply;
+      const geminiText = await callGemini(prompt);
+
+      const useGemini =
+        !amount || amount > 100000 || isPriceReplyConsistent(geminiText, amount, rateLabel);
+      replyText = useGemini && geminiText ? geminiText : deterministicReply;
     } catch {
       replyText = deterministicReply;
     }
   } else {
+    const recentContext = history
+      .slice(-3)
+      .map((r) => `Khách: ${r.user_text || ""}\nTrợ lý: ${r.reply_text || ""}`)
+      .join("\n");
+
     try {
-      const prompt = `Bạn là trợ lý VPoint của Hải. Trả lời ngắn gọn, tự nhiên bằng tiếng Việt cho tin nhắn: "${text}"`;
+      const prompt =
+        `Bạn là trợ lý VPoint của Hải. Trả lời ngắn gọn, tự nhiên bằng tiếng Việt.\n` +
+        (recentContext ? `Ngữ cảnh gần đây:\n${recentContext}\n` : "") +
+        `Tin nhắn hiện tại của khách: "${text}"`;
       replyText =
-        (await callGemini(prompt)) ||
-        "Mình đã nhận tin nhắn, Hải sẽ phản hồi lại ngay nhé.";
+        (await callGemini(prompt)) || "Mình đã nhận tin nhắn, Hải sẽ phản hồi lại ngay nhé.";
     } catch {
       replyText =
         "Mình đã nhận tin nhắn, hệ thống đang tạm gián đoạn nên sẽ phản hồi lại ngay.";
