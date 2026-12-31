@@ -125,7 +125,7 @@ async function fetchBangGiaFallback() {
 }
 
 async function sendZaloMessage(chatId, text) {
-  const botToken = (process.env.ZALO_BOT_TOKEN || "").trim();
+  const botToken = (process.env.ZALO_TOKEN || "").trim();
   if (!botToken || !chatId || !text) {
     console.warn("[Zalo] Skip send:", {
       hasToken: Boolean(botToken),
