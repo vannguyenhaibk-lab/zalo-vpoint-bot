@@ -53,11 +53,23 @@ const STAGE_OF = {
 // Các intent kết thúc luồng.
 const END_INTENTS = new Set(["VPOINT_CLOSE", "VPOINT_BANK_INFO", "FOLLOWUP_2", "FOLLOWUP_30D"]);
 
+// Các intent thuộc cùng một luồng bán, dùng để gom số điện thoại, tài khoản đã gửi trước đó.
+const PAYMENT_WINDOW = new Set([
+  "VPOINT_SELL_PAYMENT",
+  "VPOINT_PRICE",
+  "VPOINT_SELL_ASK_AMOUNT",
+  "VPOINT_SIDE_ASK",
+  "VPOINT_HOW_TO",
+  "VPOINT_CONTACT_ONLY",
+  "FOLLOWUP_1",
+]);
+
 const AI_LABEL_HINT = "SELL, BUY, TRANSFER, PRICE, OTHER";
 
-// Số điện thoại: 0 hoặc 84, đầu số di động (3,5,7,8,9), 9 số sau đó.
-// Cho phép khoảng trắng hoặc dấu chấm/gạch giữa các nhóm số.
-const PHONE_RE = /(?<!\d)(?:0[35789]|84[35789])\d[\s.\-]?\d{3}[\s.\-]?\d{4}(?!\d)/;
+// Số điện thoại: (+84 hoặc 0) + 9 số, cho phép khoảng trắng, dấu chấm, gạch giữa các số.
+const PHONE_CAND_RE = /(?<!\d)(?:\+?84|0)\d(?:[\s.\-]?\d){8}(?!\d)/g;
+// Số tài khoản: dãy số liền nhau từ 6 đến 19 chữ số.
+const ACCOUNT_CAND_RE = /(?<!\d)\d{6,19}(?!\d)/g;
 
 // Danh sách ngân hàng (đã bỏ dấu, chữ thường). Mỗi ngân hàng có các cách viết phổ biến.
 const BANKS = [
@@ -66,7 +78,7 @@ const BANKS = [
   { name: "BIDV", aliases: ["bidv"] },
   { name: "Agribank", aliases: ["agribank", "agri bank"] },
   { name: "Techcombank", aliases: ["techcombank", "techcom", "tcb"] },
-  { name: "MB Bank", aliases: ["mb bank", "mbbank", "quan doi", "mb"] },
+  { name: "MB Bank", aliases: ["mb bank", "mbbank", "quan doi"] },
   { name: "ACB", aliases: ["acb"] },
   { name: "VPBank", aliases: ["vpbank", "vp bank"] },
   { name: "TPBank", aliases: ["tpbank", "tp bank"] },
@@ -212,6 +224,73 @@ function fmt(n) {
   return Number(n).toLocaleString("vi-VN");
 }
 
+// ---------- Số điện thoại, số tài khoản, tên ngân hàng ----------
+
+function isValidPhone(d) {
+  return /^(0[35789]\d{8}|84[35789]\d{8})$/.test(d);
+}
+
+// Tìm tên ngân hàng trong đoạn văn (không phân biệt hoa thường, có dấu hay không).
+function detectBankName(text) {
+  const norm = normalizeText(text);
+  if (!norm) return null;
+  const padded = ` ${norm} `;
+  for (const bank of BANKS) {
+    for (const alias of bank.aliases) {
+      if (padded.includes(` ${alias} `)) return bank.name;
+    }
+  }
+  return null;
+}
+
+// Tách số điện thoại, số tài khoản và tên ngân hàng từ một đoạn văn.
+// - Số điện thoại: lấy số hợp lệ cuối cùng (khách có thể gửi lại số mới).
+// - Số tài khoản: lấy dãy số 6-19 chữ số cuối cùng, bỏ qua số trùng số VPoint.
+// - forceAccount: luôn tìm số tài khoản (dùng trong bước thu thông tin thanh toán).
+function extractContact(text, { excludeAmount = null, forceAccount = false } = {}) {
+  const s = String(text || "");
+
+  let phone = null;
+  for (const m of s.matchAll(PHONE_CAND_RE)) {
+    const d = m[0].replace(/\D/g, "");
+    if (isValidPhone(d)) phone = d;
+  }
+
+  // Bỏ các số điện thoại hợp lệ khỏi đoạn văn để không nhầm thành số tài khoản hay số VPoint.
+  const stripped0 = s.replace(PHONE_CAND_RE, (m) =>
+    isValidPhone(m.replace(/\D/g, "")) ? " " : m
+  );
+
+  const bankName = detectBankName(s);
+  const allowAccount = forceAccount || Boolean(phone) || Boolean(bankName);
+
+  let account = null;
+  let accountMatch = null;
+  if (allowAccount) {
+    for (const m of stripped0.matchAll(ACCOUNT_CAND_RE)) {
+      const d = m[0];
+      if (excludeAmount !== null && d === String(excludeAmount)) continue;
+      account = d;
+      accountMatch = m;
+    }
+  }
+
+  const stripped = accountMatch
+    ? stripped0.slice(0, accountMatch.index) + " " + stripped0.slice(accountMatch.index + accountMatch[0].length)
+    : stripped0;
+
+  return {
+    phone,
+    account,
+    bankName,
+    stripped,
+    hasPhone: Boolean(phone),
+    hasAccount: Boolean(account),
+    hasBankName: Boolean(bankName),
+    complete: Boolean(phone && account && bankName),
+  };
+}
+
 // ---------- Trạng thái hội thoại ----------
 
 function isExpired(row) {
@@ -253,59 +332,26 @@ function deriveState(history) {
   return st;
 }
 
-// Gom tin khách trong bước thu thông tin thanh toán, cộng tin hiện tại.
+// Gom các tin khách trong cùng luồng bán (kể cả tin số điện thoại gửi sớm), cộng tin hiện tại.
 function collectPaymentText(history, text) {
   const rows = Array.isArray(history) ? history : [];
   const parts = [];
   for (let i = rows.length - 1; i >= 0; i--) {
     const r = rows[i];
-    if (r?.intent !== "VPOINT_SELL_PAYMENT") break;
     if (isExpired(r)) break;
+    if (!PAYMENT_WINDOW.has(r?.intent || "")) break;
     parts.unshift(r.user_text || "");
   }
   parts.push(text || "");
   return parts.join(" ");
 }
 
-// Tìm tên ngân hàng trong tin (không phân biệt hoa thường, có dấu hay không).
-function detectBankName(text) {
-  const norm = normalizeText(text);
-  if (!norm) return null;
-  const padded = ` ${norm} `;
-  for (const bank of BANKS) {
-    for (const alias of bank.aliases) {
-      if (padded.includes(` ${alias} `)) return bank.name;
-    }
-  }
-  return null;
-}
-
-// Tách số điện thoại, số tài khoản và tên ngân hàng.
-// Số điện thoại được nhận trước theo mẫu chặt. Số tài khoản là dãy 6-19 số còn lại.
-function parsePaymentInfo(text) {
-  const raw = String(text || "");
-  let phone = null;
-  let rest = raw;
-
-  const pm = raw.match(PHONE_RE);
-  if (pm) {
-    phone = pm[0].replace(/\D/g, "");
-    rest = raw.slice(0, pm.index) + " " + raw.slice(pm.index + pm[0].length);
-  }
-
-  const accMatch = rest.match(/(?<!\d)\d{6,19}(?!\d)/);
-  const account = accMatch ? accMatch[0] : null;
-  const bankName = detectBankName(raw);
-
-  return {
-    phone,
-    account,
-    bankName,
-    hasPhone: Boolean(phone),
-    hasAccount: Boolean(account),
-    hasBankName: Boolean(bankName),
-    complete: Boolean(phone && account && bankName),
-  };
+// Thông tin thanh toán đã có trong cả luồng (kể cả tin trước đó và tin hiện tại).
+function contactFrom(history, text, amount) {
+  return extractContact(collectPaymentText(history, text), {
+    excludeAmount: amount,
+    forceAccount: true,
+  });
 }
 
 // Giá bán áp dụng cho số VPoint (92% từ 10k, 90% dưới 10k).
@@ -370,7 +416,6 @@ function serviceIntent(norm) {
 }
 
 // Chọn intent theo phía giao dịch (mua/bán), số lượng và bước đang dở.
-// Không hỏi lại số lượng khi đã có, không hỏi lại phía khi đã chốt.
 function routeSide(side, c) {
   if (side === "SELL") {
     if (c.known === null) return "VPOINT_SELL_ASK_AMOUNT";
@@ -407,17 +452,15 @@ async function determineIntent(text, hasMedia, history) {
 
   const st = deriveState(history);
   const norm = normalizeText(text);
-  const payStage = st.active && st.stage === "SELL_PAYMENT";
+  const sellPaymentStage = st.active && st.stage === "SELL_PAYMENT";
 
-  // Trong bước thu thông tin, số điện thoại / số tài khoản không được coi là số VPoint.
-  const payInfoNow = payStage ? parsePaymentInfo(text) : null;
-  const looksLikePayment =
-    payStage &&
-    (payInfoNow.hasPhone ||
-      payInfoNow.hasAccount ||
-      payInfoNow.hasBankName ||
-      countDigits(text) >= 6);
-  const amountNow = looksLikePayment ? null : extractVPointAmount(text);
+  // Tách số điện thoại / tài khoản / ngân hàng trước, để không nhầm với số VPoint.
+  const contact = extractContact(text, {
+    excludeAmount: st.amount,
+    forceAccount: sellPaymentStage,
+  });
+  const contactNow = contact.hasPhone || contact.hasAccount || contact.hasBankName;
+  const amountNow = extractVPointAmount(contact.stripped);
 
   const known = amountNow ?? st.amount;
   const pointWord = hasPointWord(norm);
@@ -440,7 +483,14 @@ async function determineIntent(text, hasMedia, history) {
   if (isTransfer(norm)) return out("VPOINT_TRANSFER");
 
   if (st.active && !explicit && CANCEL_RE.test(norm)) return out("VPOINT_CLOSE");
-  if (st.active && !explicit && !pointWord && amountNow === null && THANKS_RE.test(norm)) {
+  if (
+    st.active &&
+    !explicit &&
+    !pointWord &&
+    amountNow === null &&
+    !contactNow &&
+    THANKS_RE.test(norm)
+  ) {
     return out("VPOINT_CLOSE");
   }
 
@@ -448,13 +498,25 @@ async function determineIntent(text, hasMedia, history) {
     return out("VPOINT_HOW_TO");
   }
 
-  // Đang thu thông tin thanh toán (đã chốt bán), trừ khi khách đổi sang mua.
-  if (payStage && !(explicit && explicit !== st.side)) {
-    if (known === null) return out("VPOINT_SELL_ASK_AMOUNT");
-    // Khách đưa số lượng mới trong lúc đang thu thông tin: báo giá lại.
-    if (amountNow !== null && amountNow !== st.amount) return out("VPOINT_PRICE");
-    const info = parsePaymentInfo(collectPaymentText(history, text));
-    return out(info.complete ? "VPOINT_BANK_INFO" : "VPOINT_SELL_PAYMENT");
+  // Khách gửi số điện thoại / tài khoản / tên ngân hàng trong luồng bán:
+  // ghi nhận ngay (kể cả khi chưa nói "ok"), sau đó hỏi phần còn thiếu.
+  if (contactNow && sideNow === "SELL") {
+    const info = contactFrom(history, text, known);
+    const complete = info.complete && known !== null;
+    return out(complete ? "VPOINT_BANK_INFO" : "VPOINT_SELL_PAYMENT");
+  }
+
+  // Khách chỉ gửi số điện thoại, chưa rõ mua hay bán: ghi nhận và hỏi mua hay bán.
+  if (contactNow && !sideNow && contact.hasPhone) return out("VPOINT_CONTACT_ONLY", null);
+
+  // Đang thu thông tin thanh toán và khách đưa số VPoint mới: báo giá lại.
+  if (sellPaymentStage && sideNow === "SELL" && amountNow !== null && amountNow !== st.amount) {
+    return out("VPOINT_PRICE");
+  }
+
+  // Đang thu thông tin thanh toán nhưng tin không có thông tin mới: nhắc phần còn thiếu.
+  if (sellPaymentStage && sideNow === "SELL" && amountNow === null) {
+    return out("VPOINT_SELL_PAYMENT");
   }
 
   if (sideNow) {
@@ -472,7 +534,7 @@ async function determineIntent(text, hasMedia, history) {
   const svc = serviceIntent(norm);
   if (svc) return out(svc, null);
 
-  if (/\bchot\b|can gap|0\d{8,10}/.test(norm)) return out("LEAD", null);
+  if (/\bchot\b|can gap/.test(norm)) return out("LEAD", null);
 
   // Luật không khớp: nhờ AI phân loại.
   const label = await classifyWithAI(text, history);
@@ -634,25 +696,39 @@ function findPreviousPriceQuote(history) {
 
 // ---------- Báo cáo cho anh Hải ----------
 
-// Khi khách gửi thêm thông tin thanh toán: gửi ngay phần mới nhận được (kèm tên ngân hàng nếu có).
-function buildNewPaymentNotes(chatId, history, text, amount) {
-  const prev = parsePaymentInfo(collectPaymentText(history, ""));
-  const cur = parsePaymentInfo(collectPaymentText(history, text));
+// Khi khách gửi thêm thông tin (số điện thoại, tên ngân hàng, số tài khoản): gửi ngay phần mới.
+function buildNewContactNotes(chatId, history, text, amount, intent) {
+  const prev = extractContact(collectPaymentText(history, ""), {
+    excludeAmount: amount,
+    forceAccount: true,
+  });
+  const cur = extractContact(collectPaymentText(history, text), {
+    excludeAmount: amount,
+    forceAccount: true,
+  });
 
-  const newFields = [];
-  if (cur.hasPhone && !prev.hasPhone) newFields.push(`• Số điện thoại: ${cur.phone}`);
-  if (cur.hasBankName && !prev.hasBankName) newFields.push(`• Ngân hàng: ${cur.bankName}`);
-  if (cur.hasAccount && !prev.hasAccount) newFields.push(`• Số tài khoản: ${cur.account}`);
+  const fields = [];
+  if (cur.hasPhone && cur.phone !== prev.phone) fields.push(`• Số điện thoại: ${cur.phone}`);
+  if (cur.hasBankName && cur.bankName !== prev.bankName) {
+    fields.push(`• Ngân hàng: ${cur.bankName}`);
+  }
+  if (cur.hasAccount && cur.account !== prev.account) {
+    fields.push(`• Số tài khoản: ${cur.account}`);
+  }
+  if (fields.length === 0) return [];
 
-  if (newFields.length === 0) return [];
+  const title =
+    intent === "VPOINT_CONTACT_ONLY"
+      ? "[Khách gửi số điện thoại]"
+      : "[Khách gửi thông tin thanh toán]";
 
   return [
     [
-      "[Khách gửi thông tin thanh toán]",
+      title,
       `• Khách (chat_id): ${chatId}`,
       amount ? `• Số VPoint đang bán: ${fmt(amount)}` : "• Số VPoint: chưa rõ",
-      ...newFields,
-      "Anh Hải lưu ý để chuẩn bị chuyển khoản.",
+      ...fields,
+      "Anh Hải lưu ý để chuẩn bị giao dịch.",
     ].join("\n"),
   ];
 }
@@ -660,7 +736,7 @@ function buildNewPaymentNotes(chatId, history, text, amount) {
 // Báo cáo tổng kết khi khách đã đủ số điện thoại, tên ngân hàng, số tài khoản và số VPoint.
 function buildSettlementReport(chatId, history, text, amount) {
   const all = collectPaymentText(history, text);
-  const info = parsePaymentInfo(all);
+  const info = contactFrom(history, text, amount);
   const hasAmount = amount !== null && amount !== undefined;
   const big = hasAmount && amount > LARGE_AMOUNT;
   const rate = hasAmount && !big ? sellRatePct(amount) : null;
@@ -810,29 +886,32 @@ function nextQuestion(side, stage, known) {
   return "Anh/chị cần thêm gì cứ nhắn em nhé ạ.";
 }
 
-// Hỏi phần thông tin thanh toán còn thiếu (số điện thoại, tên ngân hàng, số tài khoản).
-function paymentAsk(text, history) {
-  const info = parsePaymentInfo(collectPaymentText(history, text));
+// Hỏi phần thông tin thanh toán còn thiếu (số VPoint, số điện thoại, tên ngân hàng, số tài khoản).
+function paymentAsk(text, history, known) {
+  const info = contactFrom(history, text, known);
 
   const received = [];
   if (info.hasPhone) received.push("số điện thoại");
-  if (info.hasBankName) received.push(`tên ngân hàng (${info.bankName})`);
+  if (info.hasBankName) received.push(`tên ngân hàng ${info.bankName}`);
   if (info.hasAccount) received.push("số tài khoản");
 
   const missing = [];
+  if (known === null) missing.push("số VPoint muốn bán");
   if (!info.hasPhone) missing.push("số điện thoại");
-  if (!info.hasBankName) missing.push("tên ngân hàng (ví dụ Vietcombank, BIDV, Techcombank)");
+  if (!info.hasBankName) missing.push("tên ngân hàng");
   if (!info.hasAccount) missing.push("số tài khoản");
 
   if (received.length === 0) {
     return (
-      "Dạ anh/chị chốt bán thì gửi giúp em số điện thoại, tên ngân hàng và số tài khoản " +
+      `Dạ anh/chị chốt bán thì gửi giúp em ${missing.join(", ")} ` +
       `(kèm tên chủ tài khoản) để em chuyển cho A Hải xử lý nhé ạ. ${CONTACT_LINE}`
     );
   }
 
-  const got = received.length ? `Dạ em đã nhận ${received.join(", ")} và gửi cho anh Hải rồi ạ. ` : "";
-  return `${got}Anh/chị gửi thêm giúp em ${missing.join(" và ")} nhé ạ. ${CONTACT_LINE}`;
+  return (
+    `Dạ em đã nhận ${received.join(", ")} và gửi cho anh Hải rồi ạ. ` +
+    `Anh/chị gửi thêm giúp em ${missing.join(", ")} nhé ạ. ${CONTACT_LINE}`
+  );
 }
 
 async function buildGeneralReply(text, history, isFirst, intent) {
@@ -869,6 +948,12 @@ async function buildReply(r, { text, history, isFirst }) {
     case "MEDIA_RECEIPT":
       return "Dạ em đã nhận ảnh VinClub/tệp đính kèm. Anh/chị cho em biết số VPoint cụ thể để em báo giá nhé ạ.";
 
+    case "VPOINT_CONTACT_ONLY":
+      return g(
+        "Dạ em đã ghi nhận số điện thoại của anh/chị và gửi cho anh Hải rồi ạ. " +
+          "Anh/chị đang muốn mua hay bán VPoint ạ?"
+      );
+
     case "VPOINT_SIDE_ASK":
       return g(SIDE_ASK_TEXT);
 
@@ -879,7 +964,7 @@ async function buildReply(r, { text, history, isFirst }) {
       return g(sellQuote(r.known, history));
 
     case "VPOINT_SELL_PAYMENT":
-      return paymentAsk(text, history);
+      return paymentAsk(text, history, r.known);
 
     case "VPOINT_BANK_INFO":
       return (
@@ -941,13 +1026,13 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia }) {
   const replyText = enforcePronouns(await buildReply(r, { text, history, isFirst }));
   const sent = await sendZaloMessage(chatId, replyText);
 
-  // Báo cáo cho anh Hải.
+  // Gửi cho anh Hải.
   if (r.intent === "VPOINT_BANK_INFO") {
-    // Đã đủ số điện thoại, tên ngân hàng, số tài khoản và số VPoint: gửi báo cáo tổng kết.
+    // Đủ số điện thoại, tên ngân hàng, số tài khoản và số VPoint: báo cáo tổng kết.
     await forwardToAdmin(buildSettlementReport(chatId, history, text, r.known));
-  } else if (r.intent === "VPOINT_SELL_PAYMENT") {
-    // Chưa đủ: gửi ngay phần thông tin mới khách vừa gửi.
-    for (const note of buildNewPaymentNotes(chatId, history, text, r.known)) {
+  } else if (r.intent === "VPOINT_SELL_PAYMENT" || r.intent === "VPOINT_CONTACT_ONLY") {
+    // Thông tin mới: gửi ngay phần vừa nhận được.
+    for (const note of buildNewContactNotes(chatId, history, text, r.known, r.intent)) {
       await forwardToAdmin(note);
     }
   }
