@@ -558,7 +558,13 @@ function getVietnamDateStr(ts = Date.now()) {
 function hasValidTodayQuote(s) {
   const col = s?.collected || {};
   if (col.custom_price_pct == null || col.custom_price_pct === "") return false;
-  if (col.price_quoted_date !== getVietnamDateStr()) return false;
+  const today = getVietnamDateStr();
+  const quotedDate =
+    col.price_quoted_date ||
+    (col.price_quoted_at && !Number.isNaN(Date.parse(col.price_quoted_at))
+      ? getVietnamDateStr(Date.parse(col.price_quoted_at))
+      : "");
+  if (quotedDate !== today) return false;
   if (col.price_quoted_side && s?.side && col.price_quoted_side !== s.side) return false;
   if (s?.quantity != null && s.quantity > LARGE_AMOUNT) return false;
   return true;
@@ -994,9 +1000,21 @@ export async function decide(st0, text, hasMedia, history = []) {
         intent = "VPOINT_DONE_REPEAT";
       }
     } else {
-      intent = sellQuoteIntent(s);
-      if (s.collected.custom_price_pct == null) {
-        forward.push(priceRequestNote(s, "khách hỏi giá bán"));
+      const mustAskAdmin = s.quantity > LARGE_AMOUNT || !hasValidTodayQuote(s);
+      if (mustAskAdmin) {
+        clearStoredQuote(s);
+        intent = sellQuoteIntent(s);
+        forward.push(
+          priceRequestNote(
+            s,
+            s.quantity > LARGE_AMOUNT ? "khách bán trên 100k, cần anh Hải báo giá riêng" : "khách hỏi giá bán"
+          )
+        );
+      } else {
+        s.stage = STAGE.SELL_QUOTED;
+        s.transaction_status = "quoted";
+        s.collected.awaiting_price_quote = false;
+        intent = "VPOINT_PRICE";
       }
     }
 
@@ -1064,9 +1082,21 @@ export async function decide(st0, text, hasMedia, history = []) {
       if (label === "SELL") {
         s.side = "sell";
         if (s.quantity != null) {
-          intent = sellQuoteIntent(s);
-          if (s.collected.custom_price_pct == null) {
-            forward.push(priceRequestNote(s, "khách hỏi giá bán"));
+          const mustAskAdmin = s.quantity > LARGE_AMOUNT || !hasValidTodayQuote(s);
+          if (mustAskAdmin) {
+            clearStoredQuote(s);
+            intent = sellQuoteIntent(s);
+            forward.push(
+              priceRequestNote(
+                s,
+                s.quantity > LARGE_AMOUNT ? "khách bán trên 100k, cần anh Hải báo giá riêng" : "khách hỏi giá bán"
+              )
+            );
+          } else {
+            s.stage = STAGE.SELL_QUOTED;
+            s.transaction_status = "quoted";
+            s.collected.awaiting_price_quote = false;
+            intent = "VPOINT_PRICE";
           }
         } else {
           s.stage = STAGE.SELL_ASK_AMOUNT;
