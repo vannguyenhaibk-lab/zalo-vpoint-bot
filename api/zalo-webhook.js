@@ -550,6 +550,29 @@ function sellQuoteIntent(s) {
 
 // ---------- Ghi chú gửi anh Hải ----------
 
+function getVietnamDateStr(ts = Date.now()) {
+  const vn = new Date(ts + 7 * 60 * 60 * 1000);
+  return vn.toISOString().slice(0, 10);
+}
+
+function hasValidTodayQuote(s) {
+  const col = s?.collected || {};
+  if (col.custom_price_pct == null || col.custom_price_pct === "") return false;
+  if (col.price_quoted_date !== getVietnamDateStr()) return false;
+  if (col.price_quoted_side && s?.side && col.price_quoted_side !== s.side) return false;
+  if (s?.quantity != null && s.quantity > LARGE_AMOUNT) return false;
+  return true;
+}
+
+function clearStoredQuote(s) {
+  if (!s?.collected) return;
+  delete s.collected.custom_price_pct;
+  delete s.collected.custom_price_note;
+  delete s.collected.price_timeout_sent;
+  delete s.collected.price_quoted_date;
+  delete s.collected.price_quoted_side;
+}
+
 function getShortCode(chatId) {
   const raw = String(chatId || "").replace(/[^a-zA-Z0-9]/g, "");
   return (raw.slice(-6) || "khach").toLowerCase();
@@ -881,6 +904,23 @@ export async function decide(st0, text, hasMedia, history = []) {
       }
     } else if (sig.contact.any) {
       const c = s.collected;
+      if (isNewSellRound) {
+        const mustAskAdmin = s.quantity > LARGE_AMOUNT || !hasValidTodayQuote(s);
+        if (mustAskAdmin) {
+          clearStoredQuote(s);
+          markAwaitingPrice(s);
+          forward.push(
+            priceRequestNote(
+              s,
+              s.quantity > LARGE_AMOUNT
+                ? "khách bán trên 100k, cần anh Hải báo giá riêng"
+                : prevStage === STAGE.SELL_DONE
+                  ? "khách báo bán thêm điểm"
+                  : "khách đổi số lượng VPoint cần bán"
+            )
+          );
+        }
+      }
       if (c.phone && c.bank_name && c.account) {
         const wasDone = prevStage === STAGE.SELL_DONE;
         s.stage = STAGE.SELL_DONE;
@@ -888,6 +928,10 @@ export async function decide(st0, text, hasMedia, history = []) {
         if (!wasDone || contactChanged) {
           intent = "VPOINT_BANK_INFO";
           forward.push(settlementReport(s));
+        } else if (isNewSellRound) {
+          intent = "VPOINT_PRICE";
+          s.stage = STAGE.SELL_QUOTED;
+          s.transaction_status = "quoted";
         } else {
           intent = "VPOINT_DONE_REPEAT";
         }
@@ -898,20 +942,25 @@ export async function decide(st0, text, hasMedia, history = []) {
         if (contactChanged) forward.push(contactNote(chatId, s, sig.contact));
       }
     } else if (amountApplied || switched) {
-      if (isNewSellRound) {
-        delete s.collected.custom_price_pct;
-        delete s.collected.custom_price_note;
-        delete s.collected.price_timeout_sent;
-      }
-      intent = sellQuoteIntent(s);
-      const reason =
-        prevStage === STAGE.SELL_DONE
-          ? "khách báo bán thêm điểm"
-          : prevQty != null && amountNow !== prevQty
-            ? "khách đổi số lượng VPoint cần bán"
-            : "khách hỏi giá bán";
-      if (isNewSellRound || s.collected.custom_price_pct == null) {
+      const mustAskAdmin =
+        switched || s.quantity > LARGE_AMOUNT || !hasValidTodayQuote(s);
+      if (mustAskAdmin) {
+        clearStoredQuote(s);
+        intent = sellQuoteIntent(s);
+        const reason =
+          s.quantity > LARGE_AMOUNT
+            ? "khách bán trên 100k, cần anh Hải báo giá riêng"
+            : prevStage === STAGE.SELL_DONE
+              ? "khách báo bán thêm điểm"
+              : prevQty != null && amountNow !== prevQty
+                ? "khách đổi số lượng VPoint cần bán"
+                : "khách hỏi giá bán";
         forward.push(priceRequestNote(s, reason));
+      } else {
+        s.stage = STAGE.SELL_QUOTED;
+        s.transaction_status = "quoted";
+        s.collected.awaiting_price_quote = false;
+        intent = "VPOINT_PRICE";
       }
     } else if (QUOTED_STAGES.has(prevStage)) {
       if (yes) {
@@ -932,7 +981,18 @@ export async function decide(st0, text, hasMedia, history = []) {
     } else if (prevStage === STAGE.SELL_COLLECT) {
       intent = "VPOINT_SELL_PAYMENT";
     } else if (prevStage === STAGE.SELL_DONE) {
-      intent = "VPOINT_DONE_REPEAT";
+      if (sig.explicit === "SELL" || sig.pointWord || /them|nua|tiep/.test(norm0)) {
+        if (!hasValidTodayQuote({ ...s, quantity: null })) {
+          clearStoredQuote(s);
+        }
+        s.collected.awaiting_price_quote = false;
+        s.quantity = null;
+        s.stage = STAGE.SELL_ASK_AMOUNT;
+        s.transaction_status = "open";
+        intent = "VPOINT_SELL_ASK_AMOUNT";
+      } else {
+        intent = "VPOINT_DONE_REPEAT";
+      }
     } else {
       intent = sellQuoteIntent(s);
       if (s.collected.custom_price_pct == null) {
@@ -952,17 +1012,21 @@ export async function decide(st0, text, hasMedia, history = []) {
       intent = "VPOINT_BUY_PRICE_ASK";
       unknownHit = !sig.hasSignal;
     } else if (s.quantity != null) {
-      if (isNewSellRound) {
-        delete s.collected.custom_price_pct;
-        delete s.collected.custom_price_note;
-        delete s.collected.price_timeout_sent;
-      }
+      const mustAskAdmin = switched || s.quantity > LARGE_AMOUNT || !hasValidTodayQuote(s);
       s.stage = STAGE.BUY_QUOTED;
       s.transaction_status = "quoted";
       intent = "VPOINT_BUY_PRICE";
-      if (isNewSellRound || s.collected.custom_price_pct == null) {
+      if (mustAskAdmin) {
+        clearStoredQuote(s);
         markAwaitingPrice(s);
-        forward.push(priceRequestNote(s, "khách hỏi giá mua"));
+        forward.push(
+          priceRequestNote(
+            s,
+            s.quantity > LARGE_AMOUNT ? "khách mua trên 100k, cần anh Hải báo giá riêng" : "khách hỏi giá mua"
+          )
+        );
+      } else {
+        s.collected.awaiting_price_quote = false;
       }
     } else if (MONEY_RE.test(norm0)) {
       s.stage = STAGE.BUY_ASK_AMOUNT;
@@ -1995,6 +2059,8 @@ async function handleAdminReply(parsed) {
   st.collected.custom_price_note = cmd.note || "";
   st.collected.awaiting_price_quote = false;
   st.collected.price_quoted_at = new Date().toISOString();
+  st.collected.price_quoted_date = getVietnamDateStr();
+  st.collected.price_quoted_side = st.side || "sell";
   if (st.side === "buy") {
     st.stage = STAGE.BUY_QUOTED;
   } else {
@@ -2077,6 +2143,8 @@ export async function flushTimedOutQuotes() {
     st.collected.awaiting_price_quote = false;
     st.collected.price_timeout_sent = true;
     st.collected.price_quoted_at = new Date().toISOString();
+    st.collected.price_quoted_date = getVietnamDateStr();
+    st.collected.price_quoted_side = st.side || (isBuy ? "buy" : "sell");
     st.stage = isBuy ? STAGE.BUY_QUOTED : STAGE.SELL_QUOTED;
     st.transaction_status = "quoted";
 
