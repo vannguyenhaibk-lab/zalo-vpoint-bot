@@ -855,8 +855,11 @@ export async function decide(st0, text, hasMedia, history = []) {
     }
   }
 
+  const prevQty = s.quantity;
   const amountNow = sig.amount;
   const amountApplied = amountNow !== null;
+  const isNewSellRound =
+    (amountApplied && (amountNow !== prevQty || prevStage === STAGE.SELL_DONE)) || switched;
   if (amountApplied) s.quantity = amountNow;
 
   const contactChanged = sig.contact.any ? mergeContact(s, sig.contact) : false;
@@ -895,9 +898,20 @@ export async function decide(st0, text, hasMedia, history = []) {
         if (contactChanged) forward.push(contactNote(chatId, s, sig.contact));
       }
     } else if (amountApplied || switched) {
+      if (isNewSellRound) {
+        delete s.collected.custom_price_pct;
+        delete s.collected.custom_price_note;
+        delete s.collected.price_timeout_sent;
+      }
       intent = sellQuoteIntent(s);
-      if (s.collected.custom_price_pct == null) {
-        forward.push(priceRequestNote(s, "khách hỏi giá bán"));
+      const reason =
+        prevStage === STAGE.SELL_DONE
+          ? "khách báo bán thêm điểm"
+          : prevQty != null && amountNow !== prevQty
+            ? "khách đổi số lượng VPoint cần bán"
+            : "khách hỏi giá bán";
+      if (isNewSellRound || s.collected.custom_price_pct == null) {
+        forward.push(priceRequestNote(s, reason));
       }
     } else if (QUOTED_STAGES.has(prevStage)) {
       if (yes) {
@@ -938,10 +952,15 @@ export async function decide(st0, text, hasMedia, history = []) {
       intent = "VPOINT_BUY_PRICE_ASK";
       unknownHit = !sig.hasSignal;
     } else if (s.quantity != null) {
+      if (isNewSellRound) {
+        delete s.collected.custom_price_pct;
+        delete s.collected.custom_price_note;
+        delete s.collected.price_timeout_sent;
+      }
       s.stage = STAGE.BUY_QUOTED;
       s.transaction_status = "quoted";
       intent = "VPOINT_BUY_PRICE";
-      if (s.collected.custom_price_pct == null) {
+      if (isNewSellRound || s.collected.custom_price_pct == null) {
         markAwaitingPrice(s);
         forward.push(priceRequestNote(s, "khách hỏi giá mua"));
       }
