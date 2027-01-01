@@ -1875,21 +1875,27 @@ export function parseAdminPriceCommand(text) {
 }
 
 async function fetchAwaitingPriceCustomers() {
-  const { url, headers } = getSupabaseConfig();
-  if (!url) return [];
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return [];
   const res = await fetchWithTimeout(
     `${url}/rest/v1/zalo_conversations?select=chat_id,intent,quantity,collected,updated_at&order=updated_at.desc&limit=50`,
-    { method: "GET", headers },
+    {
+      method: "GET",
+      headers: { apikey: key, Authorization: `Bearer ${key}` },
+    },
     TIMEOUT.SUPABASE
   );
-  if (!res.ok) return [];
+  if (!res.ok) {
+    console.warn("[AdminPrice] Supabase HTTP:", res.status);
+    return [];
+  }
   const rows = await res.json();
   if (!Array.isArray(rows)) return [];
   return rows.filter((r) => r?.collected?.awaiting_price_quote === true);
 }
 
 function formatWaitingList(list) {
-  if (!list.length) return "Hiện không có khách nào đang chờ báo giá ạ.";
+  if (!list.length) return "Y";
   const lines = ["[Khách đang chờ báo giá]"];
   for (const r of list) {
     const col = r.collected || {};
@@ -1951,7 +1957,7 @@ async function handleAdminReply(parsed) {
     }
   } else {
     if (waiting.length === 0) {
-      await sendZaloMessage(adminId, "Hiện không có khách nào đang chờ báo giá ạ.");
+      await sendZaloMessage(adminId, "Y");
       return { ok: true, admin_action: "no_waiting" };
     }
     if (waiting.length > 1) {
