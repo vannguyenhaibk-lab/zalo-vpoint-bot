@@ -578,7 +578,7 @@ function priceRequestNote(s, reason = "khách hỏi giá") {
     `• Ghi chú: ${reason}`,
     "",
     `Anh Hải trả lời: gia #${code} <số %>`,
-    "(hoặc nhắn mỗi số % nếu chỉ có 1 khách đang chờ)",
+    "(nếu sau 3 phút anh chưa nhắn lại, bot tự báo giá mặc định cho khách)",
   ].join("\n");
 }
 
@@ -1140,7 +1140,7 @@ function sellQuoteLine(qty, state = null) {
   if (custom != null && custom !== "") {
     return `Dạ với ${fmt(qty)} VPoint, anh Hải báo giá cho anh/chị là ${custom}% ạ.`;
   }
-  return `Dạ với ${fmt(qty)} VPoint, em đã chuyển yêu cầu hỏi giá tới anh Hải rồi ạ.`;
+  return `Dạ với ${fmt(qty)} VPoint, bác đợi em xíu em báo lại.`;
 }
 
 function sellQuote(qty, state = null) {
@@ -1149,10 +1149,7 @@ function sellQuote(qty, state = null) {
   if (custom != null && custom !== "") {
     return `${sellQuoteLine(qty, state)} Anh/chị đồng ý bán thì cho em biết nhé ạ.`;
   }
-  return (
-    `Dạ với ${fmt(qty)} VPoint, em đã nhắn hỏi giá anh Hải rồi ạ. ` +
-    `Anh Hải sẽ báo giá riêng cho anh/chị sớm nhất, hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`
-  );
+  return `Dạ với ${fmt(qty)} VPoint, bác đợi em xíu em báo lại.`;
 }
 
 function buyQuote(qty, state = null) {
@@ -1165,10 +1162,7 @@ function buyQuote(qty, state = null) {
       `tổng chuyển khoản khoảng ${fmt(pay)}đ ạ. Anh/chị đồng ý thì nhắn em nhé ạ.`
     );
   }
-  return (
-    `Dạ với ${fmt(qty)} VPoint, em đã nhắn hỏi giá anh Hải rồi ạ. ` +
-    `Anh Hải sẽ báo giá riêng cho anh/chị sớm nhất, hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`
-  );
+  return `Dạ với ${fmt(qty)} VPoint, bác đợi em xíu em báo lại.`;
 }
 
 function purposeAck(label) {
@@ -1811,7 +1805,12 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
     intent: r.intent,
     isFirst,
   });
-  const replyText = applyHonorific(enforcePronouns(naturalReply), r.next);
+  const KEEP_BAC_QUOTE =
+    (r.intent === "VPOINT_PRICE" || r.intent === "VPOINT_PRICE_ASK" || r.intent === "VPOINT_BUY_PRICE") &&
+    r.next?.collected?.custom_price_pct == null;
+  const replyText = KEEP_BAC_QUOTE
+    ? naturalReply
+    : applyHonorific(enforcePronouns(naturalReply), r.next);
   const sent = await sendZaloMessage(chatId, replyText);
 
   for (const note of r.forward) await forwardToAdmin(note);
@@ -1997,6 +1996,87 @@ async function handleAdminReply(parsed) {
     `Đã gửi giá ${cmd.pct}% cho ${customerLabel(st)} (#${code})${sent ? "." : " (gửi Zalo lỗi, anh kiểm tra lại nhé)."}`
   );
   return { ok: true, admin_action: "quoted", target: target.chat_id, pct: cmd.pct, sent };
+}
+
+
+const PRICE_TIMEOUT_MS = 3 * 60 * 1000;
+
+export async function flushTimedOutQuotes() {
+  const waiting = await fetchAwaitingPriceCustomers();
+  const now = Date.now();
+  const processed = [];
+
+  for (const row of waiting) {
+    const col = row?.collected || {};
+    const requestedAt = Date.parse(col.price_requested_at || "");
+    if (!requestedAt || Number.isNaN(requestedAt)) continue;
+    if (now - requestedAt < PRICE_TIMEOUT_MS) continue;
+
+    const st = await loadState(row.chat_id);
+    st.collected = st.collected || {};
+    if (!st.collected.awaiting_price_quote) continue;
+
+    const qty = st.quantity;
+    const isBuy = st.side === "buy";
+    let msg = "";
+    let defaultPct = null;
+
+    if (qty != null && qty > LARGE_AMOUNT) {
+      msg = applyHonorific(
+        `Dạ với ${fmt(qty)} VPoint (trên 100k), giá sẽ tùy số lượng ạ. Anh/chị liên hệ trực tiếp ${ADMIN_LINE} để được báo giá chi tiết nhé ạ.`,
+        st
+      );
+      st.collected.custom_price_pct = null;
+    } else if (isBuy) {
+      defaultPct = BUY_RATE_PCT;
+      const payLine =
+        qty != null
+          ? `, tổng chuyển khoản khoảng ${fmt(Math.round(((qty * defaultPct) / 100) * VPOINT_UNIT_VND))}đ`
+          : "";
+      const qtyText = qty != null ? `cho ${fmt(qty)} VPoint ` : "";
+      msg = applyHonorific(
+        `Dạ giá mua mặc định ${qtyText}hiện tại là ${defaultPct}%${payLine} ạ. Anh/chị đồng ý thì nhắn em nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`,
+        st
+      );
+      st.collected.custom_price_pct = defaultPct;
+    } else {
+      defaultPct = sellRate(qty || 0);
+      const qtyText = qty != null ? `cho ${fmt(qty)} VPoint ` : "";
+      msg = applyHonorific(
+        `Dạ mức giá thu mua mặc định ${qtyText}hiện tại là ${defaultPct}% ạ. Anh/chị đồng ý bán thì gửi giúp em số điện thoại, tên ngân hàng và số tài khoản để em chuyển anh Hải xử lý nhé ạ.`,
+        st
+      );
+      st.collected.custom_price_pct = defaultPct;
+    }
+
+    st.collected.awaiting_price_quote = false;
+    st.collected.price_timeout_sent = true;
+    st.collected.price_quoted_at = new Date().toISOString();
+    st.stage = isBuy ? STAGE.BUY_QUOTED : STAGE.SELL_QUOTED;
+    st.transaction_status = "quoted";
+
+    const sent = await sendZaloMessage(row.chat_id, msg);
+    await saveState({ ...st, chat_id: row.chat_id });
+    await saveMessageLog({
+      message_id: null,
+      chat_id: row.chat_id,
+      intent: "PRICE_TIMEOUT_DEFAULT",
+      msg_type: "system",
+      user_text: "[AUTO_3MIN_TIMEOUT]",
+      reply_text: msg,
+      sent,
+    });
+
+    const code = st.collected.short_code || getShortCode(row.chat_id);
+    const label = defaultPct != null ? `${defaultPct}% (mặc định)` : "liên hệ trực tiếp (trên 100k)";
+    await forwardToAdmin(
+      `[Quá 3 phút - bot đã báo giá mặc định]\n• Mã: #${code}\n• Khách: ${customerLabel(st)}\n• Đã báo: ${label}`
+    );
+
+    processed.push({ chat_id: row.chat_id, defaultPct, sent });
+  }
+
+  return processed;
 }
 
 export default async function handler(req, res) {
