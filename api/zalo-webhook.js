@@ -34,7 +34,7 @@ const FALLBACK_GENERAL = "Dạ em đã nhận tin nhắn, A Hải sẽ phản h�
 const ASK_SIDE = "Dạ anh/chị đang muốn mua hay bán VPoint ạ?";
 const ASK_AMOUNT = "Dạ anh/chị đang có khoảng bao nhiêu VPoint ạ?";
 const ASK_PURPOSE = "Dạ anh/chị đang cần mua VPoint để làm gì ạ, mua xe hay đóng học ạ?";
-const ASK_AMOUNT_BUY = `Dạ anh/chị cho em biết khoảng bao nhiêu VPoint để em tính số tiền chuyển khoản theo giá mua ${BUY_RATE_PCT}% nhé ạ?`;
+const ASK_AMOUNT_BUY = "Dạ anh/chị cần mua khoảng bao nhiêu VPoint để em hỏi giá anh Hải báo riêng cho mình nhé ạ?";
 const ASK_SELL_PRICE = "Dạ anh/chị muốn bán ở mức giá nào ạ, để em ghi nhận cho anh Hải?";
 const ASK_BUY_PRICE = "Dạ anh/chị muốn mua ở mức giá nào ạ, để em ghi nhận cho anh Hải?";
 const ADMIN_LINE = `anh Hải số ${ADMIN_SUPPORT_PHONE}`;
@@ -52,6 +52,9 @@ const NOTIFY_HANDLED = new Set([
   "VPOINT_HANDOFF_WAIT",
   "VPOINT_PRICE_ESCALATE",
   "VPOINT_BUY_PRICE_ESCALATE",
+  "VPOINT_PRICE",
+  "VPOINT_PRICE_ASK",
+  "VPOINT_BUY_PRICE",
 ]);
 
 const QUOTED_STAGES = new Set([STAGE.SELL_QUOTED, STAGE.SELL_PRICE_ASK]);
@@ -523,9 +526,17 @@ function isPointTransfer(norm) {
 }
 
 // Báo giá bán: quyết định giai đoạn tiếp theo. Tự hỏi mức giá khi bán từ 50k đến 100k.
+function markAwaitingPrice(s) {
+  s.collected = s.collected || {};
+  s.collected.short_code = s.collected.short_code || getShortCode(s.chat_id);
+  s.collected.awaiting_price_quote = true;
+  s.collected.price_requested_at = new Date().toISOString();
+}
+
 function sellQuoteIntent(s) {
   s.stage = STAGE.SELL_QUOTED;
   s.transaction_status = "quoted";
+  markAwaitingPrice(s);
   if (
     s.quantity >= PRICE_ASK_SELL_MIN &&
     s.quantity <= LARGE_AMOUNT &&
@@ -539,12 +550,36 @@ function sellQuoteIntent(s) {
 
 // ---------- Ghi chú gửi anh Hải ----------
 
+function getShortCode(chatId) {
+  const raw = String(chatId || "").replace(/[^a-zA-Z0-9]/g, "");
+  return (raw.slice(-6) || "khach").toLowerCase();
+}
+
 function formatPriceLine(s) {
-  if (s.quantity == null) return "chưa rõ";
-  if (s.side === "buy") {
-    return s.quantity > LARGE_AMOUNT ? "trên 100k, anh Hải báo giá riêng" : `${BUY_RATE_PCT}%`;
-  }
-  return s.quantity > LARGE_AMOUNT ? "trên 100k, anh Hải báo giá riêng" : `${sellRate(s.quantity)}%`;
+  const custom = s?.collected?.custom_price_pct;
+  if (custom != null && custom !== "") return `${custom}%`;
+  if (s.quantity == null) return "chờ anh Hải báo giá";
+  return "chờ anh Hải báo giá";
+}
+
+function priceRequestNote(s, reason = "khách hỏi giá") {
+  const col = s?.collected || {};
+  const code = col.short_code || getShortCode(s.chat_id);
+  const side = s.side === "sell" ? "bán" : s.side === "buy" ? "mua" : "chưa rõ";
+  const want = col.price_wanted != null ? `${col.price_wanted}%` : "chưa có";
+  return [
+    "[Cần báo giá cho khách]",
+    `• Mã: #${code}`,
+    `• Khách: ${customerLabel(s)}`,
+    `• Nhu cầu: ${side}`,
+    `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : "chưa rõ"}`,
+    `• Mức khách mong muốn: ${want}`,
+    `• SĐT: ${col.phone || "chưa có"}`,
+    `• Ghi chú: ${reason}`,
+    "",
+    `Anh Hải trả lời: gia #${code} <số %>`,
+    "(hoặc nhắn mỗi số % nếu chỉ có 1 khách đang chờ)",
+  ].join("\n");
 }
 
 function formatShortCustomer(s) {
@@ -861,6 +896,9 @@ export async function decide(st0, text, hasMedia, history = []) {
       }
     } else if (amountApplied || switched) {
       intent = sellQuoteIntent(s);
+      if (s.collected.custom_price_pct == null) {
+        forward.push(priceRequestNote(s, "khách hỏi giá bán"));
+      }
     } else if (QUOTED_STAGES.has(prevStage)) {
       if (yes) {
         s.stage = STAGE.SELL_COLLECT;
@@ -871,6 +909,10 @@ export async function decide(st0, text, hasMedia, history = []) {
         unknownHit = !sig.hasSignal;
       } else {
         intent = "VPOINT_PRICE";
+        if (s.collected.custom_price_pct == null && !s.collected.awaiting_price_quote) {
+          markAwaitingPrice(s);
+          forward.push(priceRequestNote(s, "khách hỏi giá bán"));
+        }
         unknownHit = !sig.hasSignal;
       }
     } else if (prevStage === STAGE.SELL_COLLECT) {
@@ -879,6 +921,9 @@ export async function decide(st0, text, hasMedia, history = []) {
       intent = "VPOINT_DONE_REPEAT";
     } else {
       intent = sellQuoteIntent(s);
+      if (s.collected.custom_price_pct == null) {
+        forward.push(priceRequestNote(s, "khách hỏi giá bán"));
+      }
     }
 
     // 8. Khách mua.
@@ -896,6 +941,10 @@ export async function decide(st0, text, hasMedia, history = []) {
       s.stage = STAGE.BUY_QUOTED;
       s.transaction_status = "quoted";
       intent = "VPOINT_BUY_PRICE";
+      if (s.collected.custom_price_pct == null) {
+        markAwaitingPrice(s);
+        forward.push(priceRequestNote(s, "khách hỏi giá mua"));
+      }
     } else if (MONEY_RE.test(norm0)) {
       s.stage = STAGE.BUY_ASK_AMOUNT;
       intent = "VPOINT_BUY_ASK_AMOUNT";
@@ -933,6 +982,9 @@ export async function decide(st0, text, hasMedia, history = []) {
         s.side = "sell";
         if (s.quantity != null) {
           intent = sellQuoteIntent(s);
+          if (s.collected.custom_price_pct == null) {
+            forward.push(priceRequestNote(s, "khách hỏi giá bán"));
+          }
         } else {
           s.stage = STAGE.SELL_ASK_AMOUNT;
           intent = "VPOINT_SELL_ASK_AMOUNT";
@@ -1083,34 +1135,39 @@ function withResolution(reply) {
   return `${s}\n\n${RESOLUTION_LINE}`;
 }
 
-function sellQuoteLine(qty) {
-  return `Dạ với ${fmt(qty)} VPoint, mức giá hiện tại là ${sellRate(qty)}% ạ.`;
+function sellQuoteLine(qty, state = null) {
+  const custom = state?.collected?.custom_price_pct;
+  if (custom != null && custom !== "") {
+    return `Dạ với ${fmt(qty)} VPoint, anh Hải báo giá cho anh/chị là ${custom}% ạ.`;
+  }
+  return `Dạ với ${fmt(qty)} VPoint, em đã chuyển yêu cầu hỏi giá tới anh Hải rồi ạ.`;
 }
 
-function sellQuote(qty) {
+function sellQuote(qty, state = null) {
   if (qty == null) return ASK_AMOUNT;
-  if (qty > LARGE_AMOUNT) {
-    return (
-      `Dạ với ${fmt(qty)} VPoint (trên 100k), để em kiểm tra lại rồi báo anh/chị ngay ạ. ` +
-      `Anh/chị để lại số điện thoại để anh Hải gọi báo giá chi tiết, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`
-    );
+  const custom = state?.collected?.custom_price_pct;
+  if (custom != null && custom !== "") {
+    return `${sellQuoteLine(qty, state)} Anh/chị đồng ý bán thì cho em biết nhé ạ.`;
   }
-  return `${sellQuoteLine(qty)} Anh/chị đồng ý bán thì cho em biết nhé ạ.`;
-}
-
-function buyQuote(qty) {
-  if (qty == null) return ASK_AMOUNT;
-  if (qty > LARGE_AMOUNT) {
-    return (
-      `Dạ với ${fmt(qty)} VPoint (trên 100k), giá mua sẽ tùy số lượng. ` +
-      `Anh/chị liên hệ trực tiếp ${ADMIN_LINE} để được báo giá chi tiết nhé ạ.`
-    );
-  }
-  const pay = Math.round(((qty * BUY_RATE_PCT) / 100) * VPOINT_UNIT_VND);
   return (
-    `Dạ với ${fmt(qty)} VPoint, giá mua hiện tại là ${BUY_RATE_PCT}%, ` +
-    `anh/chị chuyển khoản khoảng ${fmt(pay)}đ ạ. Giá có thể thay đổi tùy thời điểm. ` +
-    `Nếu cần giá chi tiết theo số lượng, anh/chị liên hệ trực tiếp ${ADMIN_LINE} luôn nhé ạ.`
+    `Dạ với ${fmt(qty)} VPoint, em đã nhắn hỏi giá anh Hải rồi ạ. ` +
+    `Anh Hải sẽ báo giá riêng cho anh/chị sớm nhất, hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`
+  );
+}
+
+function buyQuote(qty, state = null) {
+  if (qty == null) return ASK_AMOUNT_BUY;
+  const custom = state?.collected?.custom_price_pct;
+  if (custom != null && custom !== "") {
+    const pay = Math.round(((qty * Number(custom)) / 100) * VPOINT_UNIT_VND);
+    return (
+      `Dạ với ${fmt(qty)} VPoint, anh Hải báo giá mua cho anh/chị là ${custom}%, ` +
+      `tổng chuyển khoản khoảng ${fmt(pay)}đ ạ. Anh/chị đồng ý thì nhắn em nhé ạ.`
+    );
+  }
+  return (
+    `Dạ với ${fmt(qty)} VPoint, em đã nhắn hỏi giá anh Hải rồi ạ. ` +
+    `Anh Hải sẽ báo giá riêng cho anh/chị sớm nhất, hoặc anh/chị có thể liên hệ trực tiếp ${ADMIN_LINE} ạ.`
   );
 }
 
@@ -1119,8 +1176,7 @@ function purposeAck(label) {
     ? `Em ghi nhận anh/chị cần VPoint ${label} ạ.`
     : "Em ghi nhận anh/chị cần mua VPoint ạ.";
   return (
-    `${lead} Giá mua hiện tại là ${BUY_RATE_PCT}%. ` +
-    "Anh/chị cho em biết khoảng bao nhiêu VPoint để em tính số tiền chuyển khoản nhé ạ."
+    `${lead} Anh/chị cho em biết khoảng bao nhiêu VPoint để em nhắn anh Hải báo giá riêng cho mình nhé ạ.`
   );
 }
 
@@ -1240,10 +1296,10 @@ async function buildReply(r, { text, history, isFirst }) {
       return g(ASK_AMOUNT);
 
     case "VPOINT_PRICE":
-      return g(sellQuote(s.quantity));
+      return g(sellQuote(s.quantity, s));
 
     case "VPOINT_PRICE_ASK":
-      return g(`${sellQuoteLine(s.quantity)} ${ASK_SELL_PRICE}`);
+      return g(`${sellQuoteLine(s.quantity, s)} ${ASK_SELL_PRICE}`);
 
     case "VPOINT_PRICE_COMPLAIN":
       return g(ASK_SELL_PRICE);
@@ -1306,7 +1362,7 @@ async function buildReply(r, { text, history, isFirst }) {
       return g(ASK_AMOUNT_BUY);
 
     case "VPOINT_BUY_PRICE":
-      return g(buyQuote(s.quantity));
+      return g(buyQuote(s.quantity, s));
 
     case "VPOINT_BUY_PRICE_ASK":
       return g(ASK_BUY_PRICE);
@@ -1360,6 +1416,12 @@ const SKIP_POLISH_INTENTS = new Set([
   "MEDIA_RECEIPT",
   "VPOINT_TRANSFER",
   "VPOINT_BANK_INFO",
+  "VPOINT_PRICE",
+  "VPOINT_PRICE_ASK",
+  "VPOINT_BUY_PRICE",
+  "VPOINT_BUY_CAR",
+  "VPOINT_BUY_SCHOOL",
+  "VPOINT_BUY_OTHER",
 ]);
 
 function extractPctTokens(s) {
@@ -1770,6 +1832,173 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
   return { intent: r.intent, sent };
 }
 
+
+// ---------- Anh Hải báo giá riêng từng khách ----------
+
+export function parseAdminPriceCommand(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return null;
+  const norm = stripAccents(raw).toLowerCase().trim();
+
+  if (/^(cho gia|danh sach|ds|waiting|list)$/i.test(norm)) {
+    return { type: "list" };
+  }
+
+  // Dạng có mã khách: "gia #4280b 90", "bao gia 4280b 91.5% ck ngay", "4280b 92"
+  const mCode = raw.match(/^(?:(?:gi[aá]|b[aá]o\s*gi[aá]|bg)\s+)?#?([a-zA-Z0-9]{4,12})\s+(\d{2,3}(?:[.,]\d{1,2})?)\s*%?(?:\s+(.+))?$/i);
+  if (mCode) {
+    const pct = Number(mCode[2].replace(",", "."));
+    if (pct >= 40 && pct <= 105) {
+      return {
+        type: "quote",
+        code: mCode[1].toLowerCase(),
+        pct,
+        note: (mCode[3] || "").trim(),
+      };
+    }
+  }
+
+  // Dạng ngắn chỉ nhắn số %: "90" hoặc "90%" (dùng khi chỉ có 1 khách đang chờ báo giá)
+  const mBare = raw.match(/^(\d{2,3}(?:[.,]\d{1,2})?)\s*%?(?:\s+(.+))?$/);
+  if (mBare) {
+    const pct = Number(mBare[1].replace(",", "."));
+    if (pct >= 40 && pct <= 105) {
+      return {
+        type: "quote",
+        code: null,
+        pct,
+        note: (mBare[2] || "").trim(),
+      };
+    }
+  }
+
+  return null;
+}
+
+async function fetchAwaitingPriceCustomers() {
+  const { url, headers } = getSupabaseConfig();
+  if (!url) return [];
+  const res = await fetchWithTimeout(
+    `${url}/rest/v1/zalo_conversations?select=chat_id,intent,quantity,collected,updated_at&order=updated_at.desc&limit=50`,
+    { method: "GET", headers },
+    TIMEOUT.SUPABASE
+  );
+  if (!res.ok) return [];
+  const rows = await res.json();
+  if (!Array.isArray(rows)) return [];
+  return rows.filter((r) => r?.collected?.awaiting_price_quote === true);
+}
+
+function formatWaitingList(list) {
+  if (!list.length) return "Hiện không có khách nào đang chờ báo giá ạ.";
+  const lines = ["[Khách đang chờ báo giá]"];
+  for (const r of list) {
+    const col = r.collected || {};
+    const code = col.short_code || getShortCode(r.chat_id);
+    const name = col.display_name || r.chat_id;
+    const side = r.intent === "sell" ? "bán" : r.intent === "buy" ? "mua" : "chưa rõ";
+    const qty = r.quantity != null ? fmt(r.quantity) : "chưa rõ";
+    lines.push(`• #${code} | ${name} | ${side} ${qty} VP`);
+  }
+  lines.push("", "Anh Hải trả lời: gia #<mã> <số %>");
+  return lines.join("\n");
+}
+
+function buildAdminQuotedCustomerReply(st, pct, note) {
+  const qtyText = st.quantity != null ? `cho ${fmt(st.quantity)} VPoint ` : "";
+  const extra = note ? ` (${note})` : "";
+  if (st.side === "buy") {
+    const payLine =
+      st.quantity != null
+        ? `, tổng chuyển khoản khoảng ${fmt(Math.round(((st.quantity * pct) / 100) * VPOINT_UNIT_VND))}đ`
+        : "";
+    return applyHonorific(
+      `Dạ anh Hải báo giá mua ${qtyText}là ${pct}%${payLine}${extra} ạ. Anh/chị đồng ý thì nhắn em nhé ạ, hoặc liên hệ trực tiếp ${ADMIN_LINE} ạ.`,
+      st
+    );
+  }
+  return applyHonorific(
+    `Dạ anh Hải báo giá thu mua ${qtyText}là ${pct}%${extra} ạ. Anh/chị đồng ý bán thì gửi giúp em số điện thoại, tên ngân hàng và số tài khoản để em chuyển anh Hải xử lý nhé ạ.`,
+    st
+  );
+}
+
+async function handleAdminReply(parsed) {
+  const adminId = parsed.chatId;
+  const cmd = parseAdminPriceCommand(parsed.text);
+  if (!cmd) {
+    return { ok: true, ignored: true, reason: "admin_non_command" };
+  }
+
+  const waiting = await fetchAwaitingPriceCustomers();
+  if (cmd.type === "list") {
+    await sendZaloMessage(adminId, formatWaitingList(waiting));
+    return { ok: true, admin_action: "list", count: waiting.length };
+  }
+
+  let target = null;
+  if (cmd.code) {
+    target = waiting.find(
+      (r) =>
+        String(r?.collected?.short_code || getShortCode(r.chat_id)).toLowerCase() === cmd.code ||
+        String(r.chat_id).toLowerCase().endsWith(cmd.code)
+    );
+    if (!target) {
+      await sendZaloMessage(
+        adminId,
+        `Không tìm thấy khách mã #${cmd.code} đang chờ báo giá.\n\n${formatWaitingList(waiting)}`
+      );
+      return { ok: true, admin_action: "not_found", code: cmd.code };
+    }
+  } else {
+    if (waiting.length === 0) {
+      await sendZaloMessage(adminId, "Hiện không có khách nào đang chờ báo giá ạ.");
+      return { ok: true, admin_action: "no_waiting" };
+    }
+    if (waiting.length > 1) {
+      await sendZaloMessage(
+        adminId,
+        `Đang có ${waiting.length} khách chờ báo giá, anh Hải ghi kèm mã giúp em nhé:\n\n${formatWaitingList(waiting)}`
+      );
+      return { ok: true, admin_action: "ambiguous", count: waiting.length };
+    }
+    target = waiting[0];
+  }
+
+  const st = await loadState(target.chat_id);
+  st.collected = st.collected || {};
+  st.collected.custom_price_pct = cmd.pct;
+  st.collected.custom_price_note = cmd.note || "";
+  st.collected.awaiting_price_quote = false;
+  st.collected.price_quoted_at = new Date().toISOString();
+  if (st.side === "buy") {
+    st.stage = STAGE.BUY_QUOTED;
+  } else {
+    st.stage = STAGE.SELL_QUOTED;
+  }
+  st.transaction_status = "quoted";
+
+  const customerMsg = buildAdminQuotedCustomerReply(st, cmd.pct, cmd.note);
+  const sent = await sendZaloMessage(target.chat_id, customerMsg);
+  await saveState({ ...st, chat_id: target.chat_id });
+  await saveMessageLog({
+    message_id: parsed.messageId || null,
+    chat_id: target.chat_id,
+    intent: "ADMIN_PRICE_REPLY",
+    msg_type: "text",
+    user_text: `[ADMIN] ${parsed.text}`,
+    reply_text: customerMsg,
+    sent,
+  });
+
+  const code = st.collected.short_code || getShortCode(target.chat_id);
+  await sendZaloMessage(
+    adminId,
+    `Đã gửi giá ${cmd.pct}% cho ${customerLabel(st)} (#${code})${sent ? "." : " (gửi Zalo lỗi, anh kiểm tra lại nhé)."}`
+  );
+  return { ok: true, admin_action: "quoted", target: target.chat_id, pct: cmd.pct, sent };
+}
+
 export default async function handler(req, res) {
   if (req.method === "GET") {
     return res.status(200).json({ ok: true, service: "zalo-webhook" });
@@ -1808,7 +2037,13 @@ export default async function handler(req, res) {
 
   const adminId = (process.env.ADMIN_CHAT_ID || "").trim();
   if (adminId && parsed.chatId === adminId) {
-    return res.status(200).json({ ok: true, ignored: true, reason: "admin" });
+    try {
+      const adminRes = await handleAdminReply(parsed);
+      return res.status(200).json(adminRes);
+    } catch (e) {
+      console.error("[Webhook] admin reply failed:", e?.message || e);
+      return res.status(200).json({ ok: false, error: "admin_handler_failed" });
+    }
   }
 
   if (!parsed.text && !parsed.hasMedia && !parsed.contactPhone && !parsed.isContactEvent) {
