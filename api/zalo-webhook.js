@@ -592,24 +592,44 @@ function formatPriceLine(s) {
   return "chờ anh Hải báo giá";
 }
 
+function formatShortVnd(amount) {
+  const n = Number(amount) || 0;
+  if (n >= 1000000) {
+    const tr = (n / 1000000).toFixed(n % 1000000 === 0 ? 0 : 1).replace(".", ",");
+    return `${tr}tr`;
+  }
+  return `${fmt(Math.round(n))}đ`;
+}
+
 function priceRequestNote(s, reason = "khách hỏi giá") {
   const col = s?.collected || {};
   const code = col.short_code || getShortCode(s.chat_id);
-  const side = s.side === "sell" ? "bán" : s.side === "buy" ? "mua" : "chưa rõ";
-  const want = col.price_wanted != null ? `${col.price_wanted}%` : "chưa có";
-  return [
-    "[Cần báo giá cho khách]",
-    `• Mã: #${code}`,
-    `• Khách: ${customerLabel(s)}`,
-    `• Nhu cầu: ${side}`,
-    `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : "chưa rõ"}`,
-    `• Mức khách mong muốn: ${want}`,
-    `• SĐT: ${col.phone || "chưa có"}`,
-    `• Ghi chú: ${reason}`,
-    "",
-    `Anh Hải trả lời: gia #${code} <số %>`,
-    "(nếu sau 3 phút anh chưa nhắn lại, bot tự báo giá mặc định cho khách)",
-  ].join("\n");
+  const name = getCustomerAddress(s, true);
+  const sideLabel = s.side === "sell" ? "Bán" : s.side === "buy" ? "Mua" : "Chưa rõ";
+  const qty = s.quantity;
+  let dealLine = `${sideLabel} ${qty != null ? `${fmt(qty)} VP` : "(chưa rõ số lượng)"}`;
+
+  if (qty != null && qty <= LARGE_AMOUNT) {
+    const refPct = s.side === "buy" ? BUY_RATE_PCT : sellRate(qty);
+    const est = Math.round(((qty * refPct) / 100) * VPOINT_UNIT_VND);
+    dealLine += ` (mặc định ${refPct}% ≈ ${formatShortVnd(est)})`;
+  } else if (qty != null && qty > LARGE_AMOUNT) {
+    dealLine += " (đơn lớn >100k — báo giá riêng)";
+  }
+
+  const extras = [];
+  if (col.price_wanted != null) extras.push(`mong muốn ${col.price_wanted}%`);
+  if (col.phone) extras.push(`SĐT ${col.phone}`);
+
+  const lines = [
+    `Hỏi giá #${code} — ${name}`,
+    dealLine + (extras.length ? ` · ${extras.join(" · ")}` : ""),
+  ];
+  if (reason && reason !== "khách hỏi giá bán" && reason !== "khách hỏi giá mua") {
+    lines.push(`Ghi chú: ${reason}`);
+  }
+  lines.push(`Nhắn "${qty != null && qty <= LARGE_AMOUNT ? (s.side === "buy" ? BUY_RATE_PCT : sellRate(qty)) : "<số %>"}" (hoặc "#${code} <số %>") · 3 phút tự báo mặc định.`);
+  return lines.join("\n");
 }
 
 function formatShortCustomer(s) {
@@ -619,17 +639,21 @@ function formatShortCustomer(s) {
 
 function contactNote(chatId, s, c) {
   const col = s?.collected || {};
-  return [
-    "[Khách gửi thông tin]",
-    `• Khách: ${formatShortCustomer(s)}`,
-    `• Số điện thoại: ${c.phone || col.phone || ""}`,
-    `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : ""}`,
-    `• Giá: ${formatPriceLine(s)}`,
-    `• Ngân hàng: ${c.bankName || col.bank_name || ""}`,
-    `• Số tài khoản: ${c.account || col.account || ""}`,
-    "",
-    "Anh Hải lưu ý để chuẩn bị giao dịch.",
-  ].join("\n");
+  const phone = c.phone || col.phone || "";
+  const bank = c.bankName || col.bank_name || "";
+  const account = c.account || col.account || "";
+  const lines = [`Cập nhật từ ${getCustomerAddress(s, true)}:`];
+  if (phone) lines.push(`• SĐT: ${phone}`);
+  if (bank) lines.push(`• Ngân hàng: ${bank}`);
+  if (account) lines.push(`• STK: ${account}`);
+  if (s.quantity != null) lines.push(`• VPoint: ${fmt(s.quantity)} (${formatPriceLine(s)})`);
+
+  const miss = [];
+  if (!phone) miss.push("SĐT");
+  if (!bank) miss.push("ngân hàng");
+  if (!account) miss.push("STK");
+  if (miss.length) lines.push(`Còn thiếu: ${miss.join(", ")}.`);
+  return lines.join("\n");
 }
 
 function settlementReport(s) {
@@ -648,17 +672,55 @@ function settlementReport(s) {
 }
 
 function handoffNote(s, reason) {
-  const side = s.side === "sell" ? "bán" : s.side === "buy" ? "mua" : "chưa rõ";
-  const want = s.collected.price_wanted;
-  return [
-    "[Khách cần anh Hải hỗ trợ trực tiếp]",
-    `• Khách: ${customerLabel(s)}`,
-    `• Nhu cầu: ${side}`,
-    `• Số VPoint: ${s.quantity != null ? fmt(s.quantity) : "chưa rõ"}`,
-    `• Mức khách mong muốn: ${want ? `${want}%` : "chưa có"}`,
-    `• Số điện thoại: ${s.collected.phone || "chưa có"}`,
-    `• Lý do: ${reason}`,
-  ].join("\n");
+  const col = s?.collected || {};
+  const parts = [];
+  if (s.side === "sell" || s.side === "buy") parts.push(s.side === "sell" ? "bán" : "mua");
+  if (s.quantity != null) parts.push(`${fmt(s.quantity)} VP`);
+  if (col.price_wanted != null) parts.push(`mong muốn ${col.price_wanted}%`);
+  if (col.phone) parts.push(`SĐT ${col.phone}`);
+  const lines = [`Cần anh Hải xem — ${getCustomerAddress(s, true)}`];
+  if (parts.length) lines.push(parts.join(" · "));
+  lines.push(reason);
+  if (!col.phone) lines.push("(Chưa có SĐT khách)");
+  return lines.join("\n");
+}
+
+async function summarizeNoteForAdmin(note, { state, text, history, intent }) {
+  // Giữ nguyên phiếu hỏi giá gọn, phiếu cập nhật SĐT và phiếu tổng kết 6 dòng chuẩn.
+  if (
+    !note ||
+    note.startsWith("Hỏi giá #") ||
+    note.startsWith("[Khách gửi thông tin]") ||
+    note.startsWith("Cập nhật từ ") ||
+    note.startsWith("[Quá 3 phút")
+  ) {
+    return note;
+  }
+  if (!["VOUCHER", "VPOINT_HANDOFF", "VPOINT_HANDOFF_WAIT", "VPOINT_PRICE_ESCALATE", "VPOINT_BUY_PRICE_ESCALATE"].includes(intent)) {
+    return note;
+  }
+  try {
+    const recent = (history || [])
+      .slice(-4)
+      .map((r) => `Khách: ${r.user_text || ""}\nBot: ${r.reply_text || ""}`)
+      .join("\n");
+    const prompt = [
+      "Bạn là trợ lý riêng của anh Hải (thu mua VPoint & dịch vụ Vingroup).",
+      "Hãy tóm tắt ngắn gọn tình huống khách hàng để anh Hải đọc nhanh trong 3 giây trên điện thoại.",
+      "Đúng 2 dòng ngắn, tiếng Việt tự nhiên, không mở bài, không bịa thông tin:",
+      "- Dòng 1: Tên khách + khách đang muốn gì / vấn đề chính.",
+      "- Dòng 2: Thông tin còn thiếu hoặc gợi ý ngắn việc anh Hải nên làm tiếp.",
+      `Tên khách: ${getCustomerAddress(state, true)}`,
+      `Trạng thái: side=${state?.side || "chưa rõ"}, qty=${state?.quantity ?? "chưa rõ"}, phone=${state?.collected?.phone || "chưa có"}, custom_pct=${state?.collected?.custom_price_pct ?? "chưa có"}`,
+      recent ? `Lịch sử gần đây:\n${recent}` : "",
+      `Tin khách vừa gửi: "${String(text || "").trim()}"`,
+      `Ghi chú gốc: ${note}`,
+    ].filter(Boolean).join("\n");
+    const out = await callGemini(prompt, { temperature: 0.2, maxOutputTokens: 160, timeoutMs: 4000 });
+    return out || note;
+  } catch {
+    return note;
+  }
 }
 
 function looksLikeOffTopicQuestion(norm, rawText = "") {
@@ -2008,7 +2070,15 @@ async function handleMessage({ text, chatId, messageId, msgType, hasMedia, isCon
     : applyHonorific(enforcePronouns(naturalReply), r.next);
   const sent = await sendZaloMessage(chatId, replyText);
 
-  for (const note of r.forward) await forwardToAdmin(note);
+  for (const note of r.forward) {
+    const smartNote = await summarizeNoteForAdmin(note, {
+      state: r.next,
+      text: effectiveText,
+      history,
+      intent: r.intent,
+    });
+    await forwardToAdmin(smartNote);
+  }
   await saveState({ ...r.next, chat_id: chatId });
 
   const record = {
