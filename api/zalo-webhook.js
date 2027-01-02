@@ -55,6 +55,7 @@ const NOTIFY_HANDLED = new Set([
   "VPOINT_PRICE",
   "VPOINT_PRICE_ASK",
   "VPOINT_BUY_PRICE",
+  "VOUCHER",
 ]);
 
 const QUOTED_STAGES = new Set([STAGE.SELL_QUOTED, STAGE.SELL_PRICE_ASK]);
@@ -65,7 +66,7 @@ const BUY_PRICE_STAGES = new Set([STAGE.BUY_QUOTED, STAGE.BUY_ASK_AMOUNT, STAGE.
 const CANCEL_RE = /\b(thoi|de sau|huy|khoi|khong ban nua|khong mua nua|khong can nua)\b/;
 const THANKS_RE = /\b(cam on|thanks|thank)\b/;
 const YES_RE =
-  /^(ok|oke|okie|okay|u|uh|vang|da|duoc|dong y|chot|chot luon|ok luon|ban|ban luon|ban di|yes|dung|dung roi|ung)( a| nha| nhe)?$/;
+  /^(ok|oke|okie|okay|u|uh|vang|da|duoc|dong y|chot|ban|mua|yes|dung|dung roi|ung)( (ban|mua|luon|di|chot|dong y|em|anh|chi|nhe|nha|a)){0,3}$/;
 const NO_RE = /\b(khong|chua|thoi|de sau|khong ban|khong mua|khong con)\b/;
 const SIDE_SHORT_SELL = /^(toi |minh |em )?ban( luon| di| nhe| nha| a)?$/;
 const SIDE_SHORT_BUY = /^(toi |minh |em )?mua( luon| di| nhe| nha| a)?$/;
@@ -81,7 +82,7 @@ const CAR_RE = /\bxe\b|vinfast|\bvf\s*\d|\boto\b|\bo to\b/;
 const SCHOOL_RE = /\bhoc\b|vinschool|truong|con em|hoc phi|dong hoc/;
 const MONEY_RE = /bao nhieu|bao nhiu|\btien\b/;
 const HOW_RE = /giao dich|quy trinh|cach|lam sao|the nao|hinh thuc|chuyen truoc|tra truoc|thanh toan/;
-const OTHER_SERVICE_RE = /vinschool|hoc phi|dong hoc|vinfast|vinmec/;
+const OTHER_SERVICE_RE = /vinschool|hoc phi|dong hoc|vinfast|vinmec|voucher|e-?voucher|ma giam gia/;
 const TRANSFER_RE = /(chuyen|gui|tang|sang ten)(?: (?:giup|cho|lai))* (\S+)/;
 const LEAD_RE = /\bchot\b|can gap|0\d{8,10}/;
 const SELL_COMPLAINT_RE =
@@ -660,6 +661,12 @@ function handoffNote(s, reason) {
   ].join("\n");
 }
 
+function looksLikeOffTopicQuestion(norm, rawText = "") {
+  const t = String(rawText || "");
+  if (t.includes("?")) return true;
+  return /\b(bao lau|khi nao|luc nao|chua thay|chua nhan|sao roi|o dau|dia chi|tai sao|vi sao|co duoc khong|duoc khong|co nhan khong|co thu khong|co ho tro|chinh chu|hoa don|uy tin|an toan|lua dao|nhu nao|the nao|lam sao|cho hoi|hoi chut|hoi ti|doi ty|doi ti|ti nua|de em xem|de minh xem|chuyen tien truoc|ck truoc)\b/.test(norm);
+}
+
 // ---------- Bộ quyết định ----------
 
 function result(intent, next, forward = []) {
@@ -861,6 +868,18 @@ export async function decide(st0, text, hasMedia, history = []) {
     return finish(svc, s, [], false);
   }
 
+  // Khách nhắc đến voucher / e-voucher / mã giảm giá (không phải số VPoint):
+  // không lặp lại báo giá VPoint mà hỏi rõ loại voucher & báo anh Hải.
+  if (/\b(?:voucher|e-?voucher|ma giam gia)\b/.test(norm0) && sig.amount === null && !sig.pointWord) {
+    const snippet = String(text || "").trim().slice(0, 200);
+    return finish(
+      "VOUCHER",
+      s,
+      [handoffNote(s, `Khách có voucher cần tư vấn: "${snippet}"`)],
+      false
+    );
+  }
+
   if (THANKS_RE.test(norm0) && !sig.hasSignal) return finish("GENERAL_THANKS", s, [], false);
 
   // Đã kết thúc luồng cũ mà khách bắt đầu việc mới: làm mới trạng thái.
@@ -973,19 +992,29 @@ export async function decide(st0, text, hasMedia, history = []) {
         s.stage = STAGE.SELL_COLLECT;
         s.transaction_status = "collecting";
         intent = "VPOINT_SELL_PAYMENT";
-      } else if (prevStage === STAGE.SELL_PRICE_ASK) {
+      } else if (prevStage === STAGE.SELL_PRICE_ASK && !sig.hasSignal && /gia|%|cao|thap|bot|them/.test(norm0)) {
         intent = "VPOINT_PRICE_COMPLAIN";
         unknownHit = !sig.hasSignal;
-      } else {
+      } else if (sig.hasSignal || /gia|bao nhieu|nhieu tien|muc nao|rate/.test(norm0)) {
         intent = "VPOINT_PRICE";
         if (s.collected.custom_price_pct == null && !s.collected.awaiting_price_quote) {
           markAwaitingPrice(s);
           forward.push(priceRequestNote(s, "khách hỏi giá bán"));
         }
         unknownHit = !sig.hasSignal;
+      } else {
+        // Khách hỏi câu ngoài kịch bản sau khi đã báo giá (không phải hỏi giá/đồng ý):
+        // giao cho Gemini trả lời đúng câu hỏi thay vì lặp lại báo giá cũ!
+        intent = "GENERAL";
+        unknownHit = false;
       }
     } else if (prevStage === STAGE.SELL_COLLECT) {
-      intent = "VPOINT_SELL_PAYMENT";
+      if (looksLikeOffTopicQuestion(norm0, text)) {
+        intent = "GENERAL";
+        unknownHit = false;
+      } else {
+        intent = "VPOINT_SELL_PAYMENT";
+      }
     } else if (prevStage === STAGE.SELL_DONE) {
       if (sig.explicit === "SELL" || sig.pointWord || /them|nua|tiep/.test(norm0)) {
         if (!hasValidTodayQuote({ ...s, quantity: null })) {
@@ -996,6 +1025,9 @@ export async function decide(st0, text, hasMedia, history = []) {
         s.stage = STAGE.SELL_ASK_AMOUNT;
         s.transaction_status = "open";
         intent = "VPOINT_SELL_ASK_AMOUNT";
+      } else if (looksLikeOffTopicQuestion(norm0, text)) {
+        intent = "GENERAL";
+        unknownHit = false;
       } else {
         intent = "VPOINT_DONE_REPEAT";
       }
@@ -1029,6 +1061,17 @@ export async function decide(st0, text, hasMedia, history = []) {
     } else if (prevStage === STAGE.BUY_PRICE_ASK && amountNow === null && !purpose) {
       intent = "VPOINT_BUY_PRICE_ASK";
       unknownHit = !sig.hasSignal;
+    } else if (
+      prevStage === STAGE.BUY_QUOTED &&
+      !amountApplied &&
+      !switched &&
+      !sig.explicit &&
+      !yes &&
+      !/\b(gia|bao nhieu|nhieu tien|muc nao|rate)\b/.test(norm0) &&
+      (looksLikeOffTopicQuestion(norm0, text) || !sig.hasSignal)
+    ) {
+      intent = "GENERAL";
+      unknownHit = false;
     } else if (s.quantity != null) {
       const mustAskAdmin = switched || s.quantity > LARGE_AMOUNT || !hasValidTodayQuote(s);
       s.stage = STAGE.BUY_QUOTED;
@@ -1057,8 +1100,13 @@ export async function decide(st0, text, hasMedia, history = []) {
       s.collected.purpose = s.collected.purpose || "khác";
       intent = "VPOINT_BUY_OTHER";
     } else if (prevStage === STAGE.BUY_ASK_AMOUNT) {
-      intent = "VPOINT_BUY_ASK_AMOUNT";
-      unknownHit = !sig.hasSignal;
+      if (looksLikeOffTopicQuestion(norm0, text)) {
+        intent = "GENERAL";
+        unknownHit = false;
+      } else {
+        intent = "VPOINT_BUY_ASK_AMOUNT";
+        unknownHit = !sig.hasSignal;
+      }
     } else {
       s.stage = STAGE.BUY_ASK_PURPOSE;
       intent = "VPOINT_BUY_ASK";
@@ -1152,7 +1200,7 @@ async function classifyWithAI(text, history) {
 
 async function callGemini(
   promptText,
-  { temperature = 0.4, maxOutputTokens = 500, timeoutMs = TIMEOUT.gemini } = {}
+  { temperature = 0.4, maxOutputTokens = 500, timeoutMs = TIMEOUT.gemini, useSearch = false } = {}
 ) {
   const apiKey = (process.env.GEMINI_API_KEY || process.env.GEMINI_KEY || "").trim();
   if (!apiKey) throw new Error("Missing GEMINI_API_KEY");
@@ -1161,18 +1209,29 @@ async function callGemini(
     GEMINI_MODEL
   )}:generateContent`;
 
-  const response = await fetchWithTimeout(
-    url,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: promptText }] }],
-        generationConfig: { temperature, maxOutputTokens },
-      }),
-    },
-    timeoutMs
-  );
+  const sendReq = async (withSearch) => {
+    const body = {
+      contents: [{ role: "user", parts: [{ text: promptText }] }],
+      generationConfig: { temperature, maxOutputTokens },
+    };
+    if (withSearch) body.tools = [{ google_search: {} }];
+    return fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify(body),
+      },
+      timeoutMs
+    );
+  };
+
+  let response = await sendReq(useSearch);
+  if (!response.ok && useSearch) {
+    // Fallback an toàn nếu model/gói API không hỗ trợ google_search grounding
+    console.warn("[Gemini] Search grounding HTTP:", response.status, "- retrying without search");
+    response = await sendReq(false);
+  }
 
   const rawText = await response.text();
   if (!response.ok) {
@@ -1352,6 +1411,14 @@ function resumeAsk(s) {
   return `Dạ lâu rồi em chưa trao đổi với anh/chị. Anh/chị còn muốn ${side}${qty} không ạ?`;
 }
 
+const SEARCH_GROUNDED_INTENTS = new Set([
+  "VOUCHER",
+  "VINFAST",
+  "VINSCHOOL",
+  "VINMEC",
+  "GENERAL",
+]);
+
 async function buildGeneralReply(text, history, isFirst, intent, state = null) {
   const recent = history
     .slice(-6)
@@ -1363,10 +1430,12 @@ async function buildGeneralReply(text, history, isFirst, intent, state = null) {
     : "";
 
   const prompt = [
-    "Bạn là trợ lý Zalo của A Hải, hỗ trợ khách về VPoint.",
+    "Bạn là trợ lý Zalo của A Hải, hỗ trợ khách về VPoint (VinClub) và các câu hỏi liên quan đến hệ sinh thái Vingroup.",
+    "Các mảng phổ biến của Vingroup: VinClub/VPoint, VinFast (xe/voucher xe), Vinhomes, Vinpearl/VinWonders, Vinschool (học phí/voucher), Vinmec (gói khám/thẻ sức khỏe), Vincom, Xanh SM.",
+    "Nếu khách hỏi về loại voucher hoặc chính sách Vingroup cụ thể, hãy giải thích ngắn gọn đúng kiến thức (hoặc kết quả tra cứu nếu có) và hỏi đúng thông tin còn thiếu (tên loại, mệnh giá, hạn sử dụng) để chuyển anh Hải kiểm tra.",
     "Khách có thể viết sai chính tả hoặc không dấu, hãy hiểu đúng ý.",
     "Nói chuyện tự nhiên, thân thiện, ngắn gọn (2-4 câu). Không ép khách bán điểm, tối đa một câu hỏi.",
-    "Không tự đưa số điện thoại hay số tài khoản. Không bịa giá, chính sách hay cam kết.",
+    "Không tự đưa số điện thoại hay số tài khoản. Không bịa mức giá thu mua/bán (%), chính sách hay cam kết.",
     state && !state.collected?.phone
       ? "Chưa có SĐT khách: tuyệt đối không hứa 'anh Hải sẽ gọi lại/liên hệ sớm nhất'."
       : "",
@@ -1380,10 +1449,19 @@ async function buildGeneralReply(text, history, isFirst, intent, state = null) {
     .filter(Boolean)
     .join("\n");
 
+  const useSearch =
+    String(process.env.GEMINI_SEARCH || "true").toLowerCase() !== "false" &&
+    SEARCH_GROUNDED_INTENTS.has(intent);
+
+  const fallback =
+    intent === "VOUCHER"
+      ? "Dạ bên em có nhận kiểm tra voucher trong hệ sinh thái Vingroup ạ. Anh/chị cho em xin tên loại voucher, mệnh giá và hạn sử dụng để em chuyển anh Hải báo giá chính xác nhé ạ."
+      : FALLBACK_GENERAL;
+
   try {
-    return (await callGemini(prompt)) || FALLBACK_GENERAL;
+    return (await callGemini(prompt, { useSearch, timeoutMs: 6500 })) || fallback;
   } catch {
-    return FALLBACK_GENERAL;
+    return fallback;
   }
 }
 
@@ -1486,6 +1564,9 @@ async function buildReply(r, { text, history, isFirst }) {
           `Anh/chị liên hệ trực tiếp ${ADMIN_LINE} để được báo giá chi tiết nhé ạ.`
       );
 
+    case "VOUCHER":
+      return withResolution(await buildGeneralReply(text, history, isFirst, "VOUCHER", s));
+
     case "VPOINT_HOW_TO":
       return `Dạ bên em hỗ trợ chuyển khoản trước ạ. ${nextQuestion(s)}`;
 
@@ -1529,6 +1610,7 @@ const SKIP_POLISH_INTENTS = new Set([
   "VPOINT_BUY_CAR",
   "VPOINT_BUY_SCHOOL",
   "VPOINT_BUY_OTHER",
+  "VOUCHER",
 ]);
 
 function extractPctTokens(s) {
